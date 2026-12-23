@@ -20,6 +20,7 @@ from typing import Any
 
 from minireader.plugins.builtin.online_books.models import OnlineBookMeta
 from minireader.ui import theme
+from minireader.ui.legado_sources_widget import LegadoSourcesWidget
 from minireader.qt import (
     QCheckBox,
     QComboBox,
@@ -227,10 +228,13 @@ class OnlineBooksDialog(QWidget):
         self.shelf_page = self._build_shelf_page()
         self.history_page = self._build_history_page()
         self.channels_page = self._build_channels_page()
+        self.legado_page = LegadoSourcesWidget(self.plugin)
         self.tabs.addTab(self.search_page, "搜索与发现")
         self.tabs.addTab(self.shelf_page, "在线书架")
         self.tabs.addTab(self.history_page, "阅读历史")
         self.tabs.addTab(self.channels_page, "渠道管理")
+        self.tabs.addTab(self.legado_page, "Legado 书源")
+        self.legado_page.sourcesChanged.connect(self._on_legado_sources_changed)
         self.tabs.currentChanged.connect(self._on_tab_changed)
 
     def _make_status_label(self, name: str) -> QLabel:
@@ -720,6 +724,9 @@ class OnlineBooksDialog(QWidget):
             }}
             """
         )
+        legado_page = getattr(self, "legado_page", None)
+        if legado_page is not None:
+            legado_page.apply_theme()
         self.update()
 
     def _set_status(self, label: QLabel, text: str, *, error: bool = False) -> None:
@@ -737,6 +744,7 @@ class OnlineBooksDialog(QWidget):
             self.shelf_status_label,
             self.history_status_label,
             self.channel_status_label,
+            self.legado_page.status_label,
         )
         if 0 <= index < len(labels):
             return labels[index]
@@ -812,6 +820,9 @@ class OnlineBooksDialog(QWidget):
 
     def shutdown(self) -> None:
         """Detach every pending result callback; safe to call more than once."""
+        legado_page = getattr(self, "legado_page", None)
+        if legado_page is not None:
+            legado_page.shutdown()
         if self._closed:
             return
         self._closed = True
@@ -859,8 +870,17 @@ class OnlineBooksDialog(QWidget):
             self._refresh_history()
         elif index == 3:
             self._refresh_channels()
+        elif index == 4:
+            self.legado_page.refresh_sources()
         elif index == 0:
             self._refresh_search_channels()
+
+    def _on_legado_sources_changed(self) -> None:
+        """Keep search availability and channel status in sync with source state."""
+        if self._closed:
+            return
+        self._refresh_search_channels()
+        self._refresh_channels()
 
     # =============================================================== search
     def _channel_info_map(self) -> dict[str, Any]:

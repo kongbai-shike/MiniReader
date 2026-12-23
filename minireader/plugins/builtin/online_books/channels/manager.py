@@ -39,6 +39,8 @@ from .base import (
 from .custom_json import CustomJsonAdapter
 from .gutendex import GutendexAdapter
 from .http_client import HttpClient
+from .legado import LegadoChannelAdapter
+from ..legado_store import LegadoSourceStore
 from .qidian_placeholder import QidianPlaceholderAdapter
 
 logger = logging.getLogger(__name__)
@@ -224,6 +226,7 @@ class ChannelManager:
         shelf_store: OnlineShelfStore | None = None,
         load_builtins: bool = True,
         default_http_client: Any = None,
+        legado_store: LegadoSourceStore | None = None,
         timeout: float = 10.0,
         retries: int = 1,
     ) -> None:
@@ -239,6 +242,7 @@ class ChannelManager:
         )
         self.cache = cache if cache is not None else ChapterCacheStore(self.data_dir / "cache")
         self.shelf_store = shelf_store
+        self.legado_store = legado_store if legado_store is not None else LegadoSourceStore(self.data_dir)
         self._records: "OrderedDict[str, ChannelRecord]" = OrderedDict()
         self._lock = threading.RLock()
         self._load_errors: list[dict[str, str]] = []
@@ -459,6 +463,12 @@ class ChannelManager:
             ("gutendex", lambda: GutendexAdapter(http_client=self.http_client)),
             ("custom_json", lambda: CustomJsonAdapter(http_client=self.http_client)),
             ("qidian", lambda: QidianPlaceholderAdapter(http_client=self.http_client)),
+            (
+                "legado",
+                lambda: LegadoChannelAdapter(
+                    http_client=self.http_client, store=self.legado_store
+                ),
+            ),
         )
         created: list[ChannelRecord] = []
         with self._lock:
@@ -472,7 +482,12 @@ class ChannelManager:
                 cid = getattr(manifest, "id", name)
                 if cid in self._records:
                     continue
-                if self.register_channel(adapter, source="builtin", persist=False):
+                if self.register_channel(
+                    adapter,
+                    source="builtin",
+                    persist=False,
+                    default_enabled=(cid == "legado"),
+                ):
                     record = self._records.get(cid)
                     if record is not None:
                         created.append(record)
@@ -488,6 +503,7 @@ class ChannelManager:
         path: Path | str | None = None,
         replace: bool = False,
         persist: bool = True,
+        default_enabled: bool = False,
         _persist: bool | None = None,
     ) -> bool:
         """注册一个渠道适配器；初始化失败也会留下可诊断的 error 记录。"""
@@ -538,7 +554,11 @@ class ChannelManager:
                     self._persist_state()
                 return False
             actual_config = self._adapter_config(adapter, effective)
-            saved_enabled = bool(saved.get("enabled")) if isinstance(saved, Mapping) and isinstance(saved.get("enabled"), bool) else False
+            saved_enabled = (
+                bool(saved.get("enabled"))
+                if isinstance(saved, Mapping) and isinstance(saved.get("enabled"), bool)
+                else bool(default_enabled)
+            )
             enabled = saved_enabled and bool(manifest.available)
             last_error = ""
             init_error = ""
@@ -606,7 +626,7 @@ class ChannelManager:
         base = base[:48]
         candidate = base
         counter = 1
-        while candidate in self._records or candidate in ("gutendex", "custom_json", "qidian"):
+        while candidate in self._records or candidate in ("gutendex", "custom_json", "qidian", "legado"):
             candidate = f"{base}_err{counter if counter > 1 else ''}"
             counter += 1
         return candidate

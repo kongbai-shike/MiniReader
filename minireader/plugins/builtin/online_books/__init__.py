@@ -31,6 +31,18 @@ from .storage import (
     ChapterCacheStore,
     OnlineShelfStore,
 )
+from .legado_store import (
+    JS_UNSUPPORTED_REASON,
+    LegadoSourceRecord,
+    LegadoSourceStore,
+    legado_source_id,
+)
+from .channels.legado import (
+    EMPTY_SOURCES_MESSAGE as LEGADO_EMPTY_SOURCES_MESSAGE,
+    LEGADO_CHANNEL_ID,
+    LegadoChannelAdapter,
+    build_legado_manifest,
+)
 
 __all__ = [
     "OnlineBook",
@@ -46,4 +58,12 @@ __all__ = [
     "PLUGIN_ID",
     "ENTRY_ID",
     "ENTRY_LABEL",
+    "LegadoSourceStore",
+    "LegadoSourceRecord",
+    "LegadoChannelAdapter",
+    "legado_source_id",
+    "LEGADO_CHANNEL_ID",
+    "LEGADO_EMPTY_SOURCES_MESSAGE",
+    "JS_UNSUPPORTED_REASON",
+    "build_legado_manifest",
 ]

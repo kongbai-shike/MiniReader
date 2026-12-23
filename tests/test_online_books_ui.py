@@ -308,11 +308,20 @@ class OnlineBooksDialogTests(unittest.TestCase):
         window.resize(1024, 720)
         window.show()
         self._app.processEvents()
+        # Showing/resizing the host arms its geometry-save debounce. This test
+        # uses the host only to reach the online plugin and then asserts that
+        # host preference files stay byte-identical, so stop that unrelated
+        # background save while the test runs.
+        window._geom_timer.stop()
         self.windows.append(window)
         record = manager.get_record(PLUGIN_ID)
         self.assertIsNotNone(record)
         self.assertEqual(record.status, "enabled", getattr(record, "error", ""))
         plugin = record.instance
+        # Keep these legacy UI scenarios deterministic: they exercise the
+        # original three channels.  The built-in Legado channel is covered by
+        # its own dedicated tests.
+        plugin.channel_manager.disable_channel("legado")
         if configure:
             plugin.channel_manager.configure_channel(
                 "gutendex", {"base_url": self.server.base_url}
@@ -401,8 +410,9 @@ class OnlineBooksDialogTests(unittest.TestCase):
         self.assertTrue(bool(dialog.windowFlags() & Qt.Tool))
         self.assertEqual(
             [dialog.tabs.tabText(i) for i in range(dialog.tabs.count())],
-            ["搜索与发现", "在线书架", "阅读历史", "渠道管理"],
+            ["搜索与发现", "在线书架", "阅读历史", "渠道管理", "Legado 书源"],
         )
+        self.assertIs(dialog.legado_page, dialog.tabs.widget(4))
         self.assertEqual(dialog.objectName(), "OnlineBooksDialog")
         self.assertIn("就绪", window._last_plugin_message)
         dark_style = dialog.styleSheet()
@@ -687,9 +697,9 @@ class OnlineBooksDialogTests(unittest.TestCase):
         dialog.tabs.setCurrentIndex(3)
         self._app.processEvents()
 
-        self.assertEqual(len(dialog._channel_infos), 3)
+        self.assertEqual(len(dialog._channel_infos), 4)
         ids = {str(info.get("id") or "") for info in dialog._channel_infos}
-        self.assertEqual(ids, {"gutendex", "custom_json", "qidian"})
+        self.assertEqual(ids, {"gutendex", "custom_json", "qidian", "legado"})
         self.assertIn("qidian", ids)
         channel_manager = plugin.channel_manager
 

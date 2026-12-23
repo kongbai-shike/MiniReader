@@ -10,6 +10,13 @@ from .base import (
 from .custom_json import CustomJsonAdapter, build_manifest as build_custom_json_manifest
 from .gutendex import GutendexAdapter, build_manifest as build_gutendex_manifest, split_plain_text
 from .http_client import DEFAULT_USER_AGENT, HTTPClient, HttpClient
+from .legado import (
+    EMPTY_SOURCES_MESSAGE as LEGADO_EMPTY_SOURCES_MESSAGE,
+    LEGADO_CHANNEL_ID,
+    LegadoChannelAdapter,
+    build_legado_manifest,
+    create_legado_adapter,
+)
 from .manager import STATE_FILENAME, ChannelManager, ChannelRecord
 from .qidian_placeholder import (
     COMPLIANCE_NOTE as QIDIAN_COMPLIANCE_NOTE,
@@ -21,6 +28,7 @@ from .qidian_placeholder import (
 GutendexChannel = GutendexAdapter
 CustomJsonChannel = CustomJsonAdapter
 QidianPlaceholderChannel = QidianPlaceholderAdapter
+LegadoChannel = LegadoChannelAdapter
 
 __all__ = [
     "ChannelError",
@@ -37,6 +45,12 @@ __all__ = [
     "CustomJsonChannel",
     "QidianPlaceholderAdapter",
     "QidianPlaceholderChannel",
+    "LegadoChannelAdapter",
+    "LegadoChannel",
+    "LEGADO_CHANNEL_ID",
+    "LEGADO_EMPTY_SOURCES_MESSAGE",
+    "build_legado_manifest",
+    "create_legado_adapter",
     "ChannelManager",
     "ChannelRecord",
     "STATE_FILENAME",

@@ -237,6 +237,102 @@ class OnlineBooksPlugin(PluginBase):
             book.meta.channel_id, book.meta.remote_id, chapter.chapter_id
         )
 
+    # -- Legado custom sources ------------------------------------------------
+    def import_legado_text(
+        self,
+        json_text: str,
+        *,
+        default_enabled: bool = False,
+        preserve_enabled: bool = False,
+    ) -> dict[str, int]:
+        store = self._require_channel_manager().legado_store
+        return store.import_from_text(
+            json_text,
+            default_enabled=default_enabled,
+            preserve_enabled=preserve_enabled,
+        )
+
+    def import_legado_file(
+        self,
+        path: str | Path,
+        *,
+        default_enabled: bool = False,
+        preserve_enabled: bool = False,
+    ) -> dict[str, int]:
+        store = self._require_channel_manager().legado_store
+        return store.import_from_file(
+            path,
+            default_enabled=default_enabled,
+            preserve_enabled=preserve_enabled,
+        )
+
+    def import_legado_url(
+        self,
+        url: str,
+        *,
+        default_enabled: bool = False,
+        preserve_enabled: bool = False,
+    ) -> dict[str, int]:
+        manager = self._require_channel_manager()
+        return manager.legado_store.import_from_url(
+            url,
+            manager.http_client,
+            default_enabled=default_enabled,
+            preserve_enabled=preserve_enabled,
+        )
+
+    def list_legado_sources(
+        self,
+        *,
+        keyword: str = "",
+        group: str = "",
+        enabled_only: bool = False,
+        runnable_only: bool = False,
+        offset: int = 0,
+        limit: int | None = 200,
+    ) -> list[Any]:
+        store = self._require_channel_manager().legado_store
+        return store.query_sources(
+            keyword=keyword,
+            group=group,
+            enabled_only=enabled_only,
+            runnable_only=runnable_only,
+            offset=offset,
+            limit=limit,
+        )
+
+    def get_legado_source(self, source_id: str) -> Any:
+        return self._require_channel_manager().legado_store.get_source(source_id)
+
+    def legado_source_groups(self) -> list[str]:
+        return self._require_channel_manager().legado_store.groups()
+
+    def legado_stats(self) -> dict[str, int]:
+        return self._require_channel_manager().legado_store.stats()
+
+    def set_legado_source_enabled(self, source_id: str, enabled: bool) -> bool:
+        store = self._require_channel_manager().legado_store
+        return store.set_enabled(source_id, bool(enabled))
+
+    def batch_set_legado_enabled(self, source_ids: Iterable[str], enabled: bool) -> dict[str, Any]:
+        store = self._require_channel_manager().legado_store
+        return store.batch_set_enabled(list(source_ids), bool(enabled))
+
+    def remove_legado_sources(self, source_ids: Iterable[str]) -> int:
+        store = self._require_channel_manager().legado_store
+        return store.remove_sources(list(source_ids))
+
+    def clear_legado_sources(self) -> int:
+        return self._require_channel_manager().legado_store.clear_all()
+
+    def test_legado_source(self, source_id: str, keyword: str = "测试") -> dict[str, Any]:
+        manager = self._require_channel_manager()
+        adapter = manager.get_adapter("legado")
+        tester = getattr(adapter, "test_source", None)
+        if not callable(tester):
+            raise ChannelError("Legado 渠道当前不可用", "channel_error", "legado")
+        return tester(source_id, keyword=keyword)
+
     def _saved_progress(self, book_id: str) -> tuple[int, int] | None:
         """Return the persisted (chapter, offset) or None when absent."""
         store = self.shelf_store
@@ -443,7 +539,7 @@ class OnlineBooksPlugin(PluginBase):
         if record is None:
             raise ChannelError(f"未知渠道：{parsed[0]}", "channel_not_found", parsed[0])
         meta = OnlineBookMeta(
-            channel_id=parsed[0], remote_id=parsed[1], title=parsed[1]
+            channel_id=parsed[0], remote_id=parsed[1], title=""
         )
         return self.open_online_book(meta, **kwargs)
 

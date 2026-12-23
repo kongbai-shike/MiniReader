@@ -373,9 +373,11 @@ class ChannelManagerTests(unittest.TestCase):
         self.http = FakeHttp()
         self.mgr = self._make()
 
-    def _make(self) -> ChannelManager:
+    def _make(self, *, disable_legado: bool = True) -> ChannelManager:
         mgr = ChannelManager(self.dir, http_client=self.http)
         self.addCleanup(self._close_manager, mgr)
+        if disable_legado and mgr.is_enabled("legado"):
+            mgr.disable_channel("legado")
         return mgr
 
     @staticmethod
@@ -386,8 +388,12 @@ class ChannelManagerTests(unittest.TestCase):
             pass
 
     def test_defaults_listing_and_compliance(self) -> None:
-        listing = {c["id"]: c for c in self.mgr.list_channels()}
-        self.assertEqual(set(listing), {"gutendex", "custom_json", "qidian"})
+        mgr = self._make(disable_legado=False)
+        self.assertTrue(mgr.enable_channel("legado"))
+        listing = {c["id"]: c for c in mgr.list_channels()}
+        self.assertEqual(set(listing), {"gutendex", "custom_json", "qidian", "legado"})
+        self.assertEqual(listing["legado"]["enabled"], True)
+        self.assertEqual(listing["legado"]["health"]["status"], "ok")
         self.assertEqual(listing["gutendex"]["enabled"], False)
         self.assertEqual(listing["gutendex"]["health"]["status"], "disabled")
         self.assertEqual(listing["gutendex"]["health"]["latency_ms"], 0)
@@ -402,7 +408,9 @@ class ChannelManagerTests(unittest.TestCase):
         self.assertFalse(q["available"])
         self.assertTrue(q["capabilities"]["requires_auth"])
         self.assertIsNone(self.mgr.get_channel("missing"))
-        self.assertEqual(self.mgr.list_channels(include_disabled=False), [])
+        self.assertEqual(
+            [c["id"] for c in mgr.list_channels(include_disabled=False)], ["legado"]
+        )
 
     def test_enable_disable_persist_and_reload(self) -> None:
         self.assertTrue(self.mgr.enable_channel("gutendex"))
@@ -686,7 +694,10 @@ class UserChannelsTests(unittest.TestCase):
         mgr = ChannelManager(self.dir, http_client=FakeHttp())
         try:
             self.assertNotIn("user_demo", mgr)
-            self.assertEqual(set(c["id"] for c in mgr.list_channels()), {"gutendex", "custom_json", "qidian"})
+            self.assertEqual(
+                set(c["id"] for c in mgr.list_channels()),
+                {"gutendex", "custom_json", "qidian", "legado"},
+            )
         finally:
             mgr.close()
 
@@ -733,7 +744,10 @@ class OnlineBooksIntegrationTests(unittest.TestCase):
             self.assertTrue(any(item.id == book.id for item in plugin.list_shelf()))
             again.close()
             book.close()
-            self.assertEqual([c["id"] for c in mgr.list_channels() if c["enabled"]], ["user_demo"])
+            self.assertEqual(
+                [c["id"] for c in mgr.list_channels() if c["enabled"]],
+                ["legado", "user_demo"],
+            )
         finally:
             plugin.on_unload()
             plugin.on_disable()
@@ -744,6 +758,7 @@ class OnlineBooksIntegrationTests(unittest.TestCase):
         plugin.on_load(ctx)
         plugin.on_enable()
         try:
+            self.assertTrue(plugin.channel_manager.disable_channel("legado"))
             with self.assertRaises(ChannelError) as cm:
                 plugin.search_books("x")
             self.assertEqual(cm.exception.code, "no_enabled_channels")
@@ -753,7 +768,7 @@ class OnlineBooksIntegrationTests(unittest.TestCase):
             status = plugin.get_status()
             self.assertTrue(status["active"])
             self.assertTrue(status["loaded"])
-            self.assertEqual(status["channels"], 3)
+            self.assertEqual(status["channels"], 4)
             plugin.on_unload()
             self.assertEqual(plugin.channel_manager, None)
         finally:
@@ -767,6 +782,7 @@ class OnlineBooksIntegrationTests(unittest.TestCase):
         try:
             mgr = plugin.channel_manager
             self.assertIsNotNone(mgr)
+            self.assertTrue(mgr.disable_channel("legado"))
             with self.assertRaises(ChannelError):
                 mgr.search("anything")
             self.assertFalse(mgr.enable_channel("qidian"))

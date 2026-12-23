@@ -23,6 +23,23 @@ DEFAULT_USER_AGENT = "MiniReader/1.0 (+online-books channel client)"
 _CHARSET_RE = re.compile(r"charset\s*=\s*[\"']?([^;\"'\s]+)", re.I)
 
 
+class _HttpOnlyRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Reject redirects that would leave the http/https schemes."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):  # type: ignore[no-untyped-def]
+        target = urllib.parse.urljoin(req.full_url, newurl)
+        parts = urllib.parse.urlsplit(target)
+        if parts.scheme.lower() not in ("http", "https") or not parts.hostname:
+            raise urllib.error.HTTPError(
+                req.full_url,
+                code,
+                "重定向目标只允许 http/https 地址",
+                headers,
+                fp,
+            )
+        return super().redirect_request(req, fp, code, msg, headers, target)
+
+
 def _short_snippet(data: bytes, limit: int = 180) -> str:
     snippet = data[:limit].decode("utf-8", errors="replace")
     return " ".join(snippet.split())[:limit]
@@ -97,6 +114,7 @@ class HttpClient:
             {"User-Agent": str(user_agent or DEFAULT_USER_AGENT), "Accept": "*/*"},
             headers,
         )
+        self._opener = urllib.request.build_opener(_HttpOnlyRedirectHandler())
 
     # ---- 请求准备 -----------------------------------------------------
     def _prepare_url(self, url: str, params: Mapping[str, Any] | None = None) -> str:
@@ -184,14 +202,15 @@ class HttpClient:
         cid: str,
         call_headers: Mapping[str, Any] | None = None,
         method: str = "GET",
-    ) -> tuple[bytes, str, int]:
+        body: bytes | None = None,
+    ) -> tuple[bytes, str, int, str]:
         attempts = retries + 1
         headers = _merge_headers(self.headers, call_headers)
         host = urllib.parse.urlsplit(prepared).hostname or ""
         for attempt in range(attempts):
-            request = urllib.request.Request(prepared, headers=headers, method=method)
+            request = urllib.request.Request(prepared, data=body, headers=headers, method=method)
             try:
-                with urllib.request.urlopen(request, timeout=timeout) as response:
+                with self._opener.open(request, timeout=timeout) as response:
                     status = int(getattr(response, "status", None) or response.getcode() or 0)
                     response_headers = getattr(response, "headers", None)
                     content_type = ""
@@ -208,7 +227,15 @@ class HttpClient:
                                 cid,
                                 {"limit": limit},
                             )
-                    return bytes(data), content_type, status
+                    final_url = str(getattr(response, "geturl", lambda: prepared)() or prepared)
+                    final_parts = urllib.parse.urlsplit(final_url)
+                    if final_parts.scheme.lower() not in ("http", "https") or not final_parts.hostname:
+                        raise ChannelError(
+                            "响应最终地址不是有效的 http/https URL",
+                            "invalid_url",
+                            cid,
+                        )
+                    return bytes(data), content_type, status, final_url
             except ChannelError:
                 raise
             except urllib.error.HTTPError as exc:
@@ -293,7 +320,9 @@ class HttpClient:
         max_bytes: int | None = None,
         channel_id: str | None = None,
         headers: Mapping[str, Any] | None = None,
-    ) -> tuple[bytes, str, int]:
+        method: str = "GET",
+        body: bytes | None = None,
+    ) -> tuple[bytes, str, int, str]:
         timeout_value, retries_value, limit, cid = self._resolve_options(
             timeout, retries, max_bytes, channel_id
         )
@@ -305,6 +334,8 @@ class HttpClient:
             limit=limit,
             cid=cid,
             call_headers=headers,
+            method=method,
+            body=body,
         )
 
     # ---- 解码 ---------------------------------------------------------
@@ -350,7 +381,7 @@ class HttpClient:
         channel_id: str | None = None,
         headers: Mapping[str, Any] | None = None,
     ) -> bytes:
-        data, _content_type, _status = self._request_raw(
+        data, _content_type, _status, _final_url = self._request_raw(
             url,
             params,
             timeout=timeout,
@@ -374,7 +405,7 @@ class HttpClient:
         encoding: str | None = None,
         errors: str = "strict",
     ) -> str:
-        data, content_type, _status = self._request_raw(
+        data, content_type, _status, _final_url = self._request_raw(
             url,
             params,
             timeout=timeout,
@@ -397,7 +428,7 @@ class HttpClient:
         headers: Mapping[str, Any] | None = None,
         encoding: str | None = None,
     ) -> Any:
-        data, content_type, _status = self._request_raw(
+        data, content_type, _status, _final_url = self._request_raw(
             url,
             params,
             timeout=timeout,
@@ -421,6 +452,133 @@ class HttpClient:
                 "invalid_json",
                 channel_id or self.channel_id,
             ) from exc
+
+    def _body_bytes(self, body: Any, encoding: str | None) -> bytes | None:
+        if body is None:
+            return None
+        if isinstance(body, bytes):
+            return body
+        if not isinstance(body, str):
+            raise ChannelError("请求体必须是字符串或字节", "invalid_argument", self.channel_id)
+        return body.encode(encoding or "utf-8", errors="strict")
+
+    def request_bytes(
+        self,
+        url: str,
+        *,
+        method: str = "GET",
+        body: Any = None,
+        params: Mapping[str, Any] | None = None,
+        headers: Mapping[str, Any] | None = None,
+        timeout: float | None = None,
+        retries: int | None = None,
+        max_bytes: int | None = None,
+        channel_id: str | None = None,
+        encoding: str | None = None,
+    ) -> bytes:
+        data, _ct, _status, _url = self.request_bytes_with_url(
+            url,
+            method=method,
+            body=body,
+            params=params,
+            headers=headers,
+            timeout=timeout,
+            retries=retries,
+            max_bytes=max_bytes,
+            channel_id=channel_id,
+            encoding=encoding,
+        )
+        return data
+
+    def request_bytes_with_url(
+        self,
+        url: str,
+        *,
+        method: str = "GET",
+        body: Any = None,
+        params: Mapping[str, Any] | None = None,
+        headers: Mapping[str, Any] | None = None,
+        timeout: float | None = None,
+        retries: int | None = None,
+        max_bytes: int | None = None,
+        channel_id: str | None = None,
+        encoding: str | None = None,
+    ) -> tuple[bytes, str]:
+        method = str(method or "GET").upper()
+        raw_body = self._body_bytes(body, encoding)
+        data, _ct, _status, final_url = self._request_raw(
+            url,
+            params,
+            timeout=timeout,
+            retries=retries,
+            max_bytes=max_bytes,
+            channel_id=channel_id,
+            headers=headers,
+            method=method,
+            body=raw_body,
+        )
+        return data, final_url
+
+    def request_text(
+        self,
+        url: str,
+        *,
+        method: str = "GET",
+        body: Any = None,
+        params: Mapping[str, Any] | None = None,
+        headers: Mapping[str, Any] | None = None,
+        timeout: float | None = None,
+        retries: int | None = None,
+        max_bytes: int | None = None,
+        channel_id: str | None = None,
+        encoding: str | None = None,
+        errors: str = "strict",
+    ) -> str:
+        text, _final_url = self.request_text_with_url(
+            url,
+            method=method,
+            body=body,
+            params=params,
+            headers=headers,
+            timeout=timeout,
+            retries=retries,
+            max_bytes=max_bytes,
+            channel_id=channel_id,
+            encoding=encoding,
+            errors=errors,
+        )
+        return text
+
+    def request_text_with_url(
+        self,
+        url: str,
+        *,
+        method: str = "GET",
+        body: Any = None,
+        params: Mapping[str, Any] | None = None,
+        headers: Mapping[str, Any] | None = None,
+        timeout: float | None = None,
+        retries: int | None = None,
+        max_bytes: int | None = None,
+        channel_id: str | None = None,
+        encoding: str | None = None,
+        errors: str = "strict",
+    ) -> tuple[str, str]:
+        method = str(method or "GET").upper()
+        raw_body = self._body_bytes(body, encoding)
+        data, content_type, _status, final_url = self._request_raw(
+            url,
+            params,
+            timeout=timeout,
+            retries=retries,
+            max_bytes=max_bytes,
+            channel_id=channel_id,
+            headers=headers,
+            method=method,
+            body=raw_body,
+        )
+        text = self._decode_text(data, content_type, encoding=encoding, errors=errors)
+        return text, final_url
 
 
 HTTPClient = HttpClient
