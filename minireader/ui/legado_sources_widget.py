@@ -13,15 +13,19 @@ from __future__ import annotations
 
 import logging
 import math
+import threading
 from collections.abc import Callable, Mapping
+from pathlib import Path
 from typing import Any
 
 from minireader.qt import (
+    QApplication,
     QCheckBox,
     QComboBox,
     QFileDialog,
     QFrame,
     QHBoxLayout,
+    QInputDialog,
     QLabel,
     QLineEdit,
     QListWidget,
@@ -64,15 +68,22 @@ class _LegadoTask(QThread):
 
     succeeded = Signal(str, object)
     failed = Signal(str, str)
+    progress = Signal(str, object)
 
-    def __init__(self, token: str, fn: Callable[[], Any]) -> None:
+    def __init__(
+        self, token: str, fn: Callable[[Any], Any], *, with_progress: bool = False
+    ) -> None:
         super().__init__()
         self._token = token
         self._fn = fn
+        self._with_progress = with_progress
 
     def run(self) -> None:  # noqa: D401 - Qt entry point
         try:
-            result = self._fn()
+            if self._with_progress:
+                result = self._fn(lambda payload: self.progress.emit(self._token, payload))
+            else:
+                result = self._fn()
         except Exception as exc:  # noqa: BLE001 - isolate plugin/network failures
             message = str(exc).strip() or exc.__class__.__name__
             logger.warning("legado background task %s failed: %s", self._token, exc)
@@ -102,6 +113,13 @@ class LegadoSourcesWidget(QWidget):
         self._selected_source_id = ""
         self._test_results: dict[str, str] = {}
         self._clear_armed = False
+        self._checked_ids: set[str] = set()
+        self._range_anchor_row: int | None = None
+        self._delete_selected_armed = False
+        self._delete_errors_armed = False
+        self._batch_running = False
+        self._batch_token = ""
+        self._batch_cancel_event: threading.Event | None = None
 
         self._filter_timer = QTimer(self)
         self._filter_timer.setSingleShot(True)
@@ -184,6 +202,11 @@ class LegadoSourcesWidget(QWidget):
         self.enabled_only_checkbox.setObjectName("LegadoEnabledOnlyCheckBox")
         self.enabled_only_checkbox.toggled.connect(self._on_filter_controls_changed)
         filters.addWidget(self.enabled_only_checkbox)
+
+        self.error_only_checkbox = QCheckBox("仅看异常")
+        self.error_only_checkbox.setObjectName("LegadoErrorOnlyCheckBox")
+        self.error_only_checkbox.toggled.connect(self._on_filter_controls_changed)
+        filters.addWidget(self.error_only_checkbox)
         root.addLayout(filters)
 
         # ---- list + detail
@@ -196,7 +219,36 @@ class LegadoSourcesWidget(QWidget):
         self.source_list.setObjectName("LegadoSourceList")
         self.source_list.setMinimumWidth(390)
         self.source_list.currentRowChanged.connect(self._on_row_changed)
+        self.source_list.itemChanged.connect(self._on_item_changed)
+        self.source_list.itemClicked.connect(self._on_item_clicked)
         left.addWidget(self.source_list, 1)
+
+        selection_row = QHBoxLayout()
+        selection_row.setSpacing(6)
+        self.select_page_btn = self._button("全选本页", name="LegadoSelectPageButton")
+        self.select_page_btn.clicked.connect(self._on_select_page)
+        self.invert_page_btn = self._button("反选本页", name="LegadoInvertPageButton")
+        self.invert_page_btn.clicked.connect(self._on_invert_page)
+        self.select_filtered_btn = self._button("全选筛选", name="LegadoSelectFilteredButton")
+        self.select_filtered_btn.clicked.connect(self._on_select_filtered)
+        self.range_select_btn = self._button("选中区间", name="LegadoRangeSelectButton")
+        self.range_select_btn.clicked.connect(self._on_select_range)
+        self.clear_selection_btn = self._button("取消全选", name="LegadoClearSelectionButton")
+        self.clear_selection_btn.clicked.connect(self._on_clear_selection)
+        for button in (
+            self.select_page_btn,
+            self.invert_page_btn,
+            self.select_filtered_btn,
+            self.range_select_btn,
+            self.clear_selection_btn,
+        ):
+            selection_row.addWidget(button)
+        selection_row.addStretch(1)
+        left.addLayout(selection_row)
+
+        self.selection_label = QLabel("已选 0 条")
+        self.selection_label.setObjectName("LegadoSelectionLabel")
+        left.addWidget(self.selection_label)
 
         page_row = QHBoxLayout()
         page_row.setSpacing(8)
@@ -282,6 +334,57 @@ class LegadoSourcesWidget(QWidget):
         root.addLayout(body, 1)
 
         # ---- batch actions
+        selected_row = QHBoxLayout()
+        selected_row.setSpacing(6)
+        self.enable_selected_btn = self._button("启用所选", name="LegadoEnableSelectedButton")
+        self.enable_selected_btn.clicked.connect(self._on_enable_selected)
+        self.disable_selected_btn = self._button("禁用所选", name="LegadoDisableSelectedButton")
+        self.disable_selected_btn.clicked.connect(self._on_disable_selected)
+        self.delete_selected_btn = self._button("删除所选", name="LegadoDeleteSelectedButton")
+        self.delete_selected_btn.clicked.connect(self._on_delete_selected_sources)
+        self.move_top_btn = self._button("置顶所选", name="LegadoMoveTopButton")
+        self.move_top_btn.clicked.connect(self._on_move_top)
+        self.move_bottom_btn = self._button("置底所选", name="LegadoMoveBottomButton")
+        self.move_bottom_btn.clicked.connect(self._on_move_bottom)
+        self.group_selected_btn = self._button("批量分组", name="LegadoGroupSelectedButton")
+        self.group_selected_btn.clicked.connect(self._on_group_selected)
+        self.export_selected_btn = self._button("导出所选", name="LegadoExportSelectedButton")
+        self.export_selected_btn.clicked.connect(self._on_export_selected)
+        for button in (
+            self.enable_selected_btn,
+            self.disable_selected_btn,
+            self.delete_selected_btn,
+            self.move_top_btn,
+            self.move_bottom_btn,
+            self.group_selected_btn,
+            self.export_selected_btn,
+        ):
+            selected_row.addWidget(button)
+        selected_row.addStretch(1)
+        root.addLayout(selected_row)
+
+        validate_row = QHBoxLayout()
+        validate_row.setSpacing(6)
+        self.batch_test_btn = self._button("校验所选", name="LegadoBatchTestButton")
+        self.batch_test_btn.clicked.connect(self._on_batch_test_clicked)
+        self.stop_batch_test_btn = self._button("停止校验", name="LegadoStopBatchTestButton")
+        self.stop_batch_test_btn.clicked.connect(self._on_stop_batch_test)
+        self.stop_batch_test_btn.setEnabled(False)
+        self.disable_errors_btn = self._button(
+            "禁用全部异常源", name="LegadoDisableErrorsButton"
+        )
+        self.disable_errors_btn.clicked.connect(self._on_disable_error_sources)
+        self.delete_errors_btn = self._button(
+            "删除全部异常源", name="LegadoDeleteErrorsButton"
+        )
+        self.delete_errors_btn.clicked.connect(self._on_delete_error_sources)
+        validate_row.addWidget(self.batch_test_btn)
+        validate_row.addWidget(self.stop_batch_test_btn)
+        validate_row.addStretch(1)
+        validate_row.addWidget(self.disable_errors_btn)
+        validate_row.addWidget(self.delete_errors_btn)
+        root.addLayout(validate_row)
+
         batch = QHBoxLayout()
         batch.setSpacing(8)
         self.enable_page_runnable_btn = self._button(
@@ -450,18 +553,256 @@ class LegadoSourcesWidget(QWidget):
             "keyword": self.keyword_input.text().strip(),
             "group": group,
             "enabled_only": bool(self.enabled_only_checkbox.isChecked()),
-            "runnable_only": bool(self.runnable_only_checkbox.isChecked()),
+            "pure_only": bool(self.runnable_only_checkbox.isChecked()),
+            "error_only": bool(self.error_only_checkbox.isChecked()),
         }
+
+    # -------------------------------------------------- multi-select helpers
+    @property
+    def checked_ids(self) -> set[str]:
+        """Stable copy of the ids checked across all pages."""
+        return set(self._checked_ids)
+
+    def _ordered_checked_ids(self) -> list[str]:
+        """Checked ids in current record order (all ids not in the filter last)."""
+        ordered: list[str] = []
+        seen: set[str] = set()
+        for record in self._filtered_records:
+            sid = str(_rec_get(record, "source_id", "") or "")
+            if sid and sid in self._checked_ids and sid not in seen:
+                seen.add(sid)
+                ordered.append(sid)
+        for sid in sorted(self._checked_ids - seen):
+            ordered.append(sid)
+        return ordered
+
+    def _page_ids(self) -> list[str]:
+        ids: list[str] = []
+        for row in range(self.source_list.count()):
+            item = self.source_list.item(row)
+            sid = str(item.data(Qt.UserRole) or "") if item is not None else ""
+            if sid:
+                ids.append(sid)
+        return ids
+
+    def _apply_check_states_to_page(self) -> None:
+        self.source_list.blockSignals(True)
+        try:
+            for row in range(self.source_list.count()):
+                item = self.source_list.item(row)
+                if item is None:
+                    continue
+                sid = str(item.data(Qt.UserRole) or "")
+                item.setCheckState(
+                    Qt.Checked if sid in self._checked_ids else Qt.Unchecked
+                )
+        finally:
+            self.source_list.blockSignals(False)
+        self._update_action_states()
+
+    def _reset_batch_arms(self) -> None:
+        self._delete_selected_armed = False
+        self._delete_errors_armed = False
+        self.delete_selected_btn.setText("删除所选")
+        self.disable_errors_btn.setText("禁用全部异常源")
+        self.delete_errors_btn.setText("删除全部异常源")
+
+    def _reset_selection_related_state(self) -> None:
+        self._reset_batch_arms()
+        self._reset_clear_armed()
+
+    def _update_action_states(self) -> None:
+        count = len(self._checked_ids)
+        if hasattr(self, "selection_label"):
+            self.selection_label.setText(f"已选 {count} 条")
+        has_selection = count > 0 and not self._closed
+        for button in (
+            getattr(self, "enable_selected_btn", None),
+            getattr(self, "disable_selected_btn", None),
+            getattr(self, "delete_selected_btn", None),
+            getattr(self, "move_top_btn", None),
+            getattr(self, "move_bottom_btn", None),
+            getattr(self, "group_selected_btn", None),
+            getattr(self, "export_selected_btn", None),
+        ):
+            if button is not None:
+                button.setEnabled(has_selection)
+        if hasattr(self, "batch_test_btn"):
+            self.batch_test_btn.setEnabled(
+                has_selection and not self._batch_running and not self._closed
+            )
+        if hasattr(self, "stop_batch_test_btn"):
+            self.stop_batch_test_btn.setEnabled(
+                self._batch_running and not self._closed
+            )
+        selection_buttons = (
+            getattr(self, "select_page_btn", None),
+            getattr(self, "invert_page_btn", None),
+            getattr(self, "select_filtered_btn", None),
+            getattr(self, "range_select_btn", None),
+            getattr(self, "clear_selection_btn", None),
+        )
+        for button in selection_buttons:
+            if button is not None:
+                button.setEnabled(not self._closed)
+        for button in (
+            getattr(self, "disable_errors_btn", None),
+            getattr(self, "delete_errors_btn", None),
+        ):
+            if button is not None:
+                button.setEnabled(not self._closed)
+
+    def _checked_summary(self) -> str:
+        return f"已勾选 {len(self._checked_ids)} 条书源"
+
+    # -------------------------------------------------- selection actions
+    def select_all_page(self) -> int:
+        """Check every source on the current page and return how many were added."""
+        if self._closed:
+            return 0
+        ids = self._page_ids()
+        before = len(self._checked_ids)
+        self._checked_ids.update(ids)
+        self._reset_selection_related_state()
+        self._apply_check_states_to_page()
+        added = len(self._checked_ids) - before
+        self._set_status(f"已全选本页 {len(ids)} 条书源；{self._checked_summary()}。")
+        return added
+
+    def invert_page_selection(self) -> int:
+        """Toggle the check state of every source on the current page."""
+        if self._closed:
+            return 0
+        ids = self._page_ids()
+        for sid in ids:
+            if sid in self._checked_ids:
+                self._checked_ids.discard(sid)
+            else:
+                self._checked_ids.add(sid)
+        self._reset_selection_related_state()
+        self._apply_check_states_to_page()
+        self._set_status(f"已反选本页 {len(ids)} 条书源；{self._checked_summary()}。")
+        return len(ids)
+
+    def select_all_filtered(self) -> int:
+        """Check every source matching the current filter across all pages."""
+        if self._closed:
+            return 0
+        ids = [
+            str(_rec_get(record, "source_id", "") or "")
+            for record in self._filtered_records
+        ]
+        ids = [sid for sid in ids if sid]
+        self._checked_ids.update(ids)
+        self._reset_selection_related_state()
+        self._apply_check_states_to_page()
+        self._set_status(
+            f"已全选当前筛选结果 {len(ids)} 条书源；{self._checked_summary()}。"
+        )
+        return len(ids)
+
+    def clear_selection(self) -> None:
+        """Clear every checked source, including selections made on other pages."""
+        if self._closed:
+            return
+        self._checked_ids.clear()
+        self._range_anchor_row = None
+        self._reset_selection_related_state()
+        self._apply_check_states_to_page()
+        self._set_status("已取消全选。")
+
+    def select_range(
+        self, start_row: int | None = None, end_row: int | None = None
+    ) -> list[str]:
+        """Check rows between the anchor (or start_row) and end_row inclusively."""
+        if self._closed:
+            return []
+        count = self.source_list.count()
+        if count <= 0:
+            self._set_status("当前页没有书源。", error=True)
+            return []
+        start = self._range_anchor_row if start_row is None else int(start_row)
+        end = self.source_list.currentRow() if end_row is None else int(end_row)
+        if start is None or start < 0:
+            start = end
+        start = max(0, min(count - 1, start))
+        end = max(0, min(count - 1, end))
+        low, high = sorted((start, end))
+        ids: list[str] = []
+        for row in range(low, high + 1):
+            item = self.source_list.item(row)
+            if item is None:
+                continue
+            sid = str(item.data(Qt.UserRole) or "")
+            if sid:
+                ids.append(sid)
+        self._checked_ids.update(ids)
+        self._reset_selection_related_state()
+        self._apply_check_states_to_page()
+        self._set_status(
+            f"已选中第 {low + 1}–{high + 1} 行共 {len(ids)} 条书源；{self._checked_summary()}。"
+        )
+        return ids
+
+    def _on_select_page(self) -> None:
+        self.select_all_page()
+
+    def _on_invert_page(self) -> None:
+        self.invert_page_selection()
+
+    def _on_select_filtered(self) -> None:
+        self.select_all_filtered()
+
+    def _on_select_range(self) -> None:
+        self.select_range()
+
+    def _on_clear_selection(self) -> None:
+        self.clear_selection()
+
+    def _on_item_clicked(self, item: QListWidgetItem) -> None:
+        if self._closed or item is None:
+            return
+        row = self.source_list.row(item)
+        if self._shift_modifier_down():
+            self.select_range(self._range_anchor_row, row)
+        else:
+            self._range_anchor_row = row
+
+    @staticmethod
+    def _shift_modifier_down() -> bool:
+        try:
+            return bool(QApplication.keyboardModifiers() & Qt.ShiftModifier)
+        except Exception:  # noqa: BLE001 - headless bindings without modifier state
+            return False
+
+    def _on_item_changed(self, item: QListWidgetItem) -> None:
+        if self._closed or item is None:
+            return
+        sid = str(item.data(Qt.UserRole) or "")
+        if not sid:
+            return
+        row = self.source_list.row(item)
+        if row >= 0 and not self._shift_modifier_down():
+            # A checkbox toggle is also a selection gesture: this row becomes
+            # the anchor for the next Shift range pick.
+            self._range_anchor_row = row
+        if item.checkState() == Qt.Checked:
+            self._checked_ids.add(sid)
+        else:
+            self._checked_ids.discard(sid)
+        self._reset_selection_related_state()
+        self._update_action_states()
 
     def _update_stats(self, stats: Any) -> None:
         data = stats if isinstance(stats, Mapping) else {}
         total = int(data.get("total", 0) or 0)
         runnable = int(data.get("runnable", 0) or 0)
+        pure = int(data.get("pure", max(0, total - int(data.get("js", 0) or 0))) or 0)
         enabled = int(data.get("enabled", 0) or 0)
         js_count = int(data.get("js", data.get("unsupported", 0)) or 0)
         self.stats_label.setText(
-            f"总书源：{total}　纯规则可用：{runnable}　已启用：{enabled}　"
-            f"含 JS（暂不支持）：{js_count}"
+            f"总书源：{total}　纯规则可用：{pure}　可运行：{runnable}　已启用：{enabled}　"
+            f"含 JS：{js_count}"
         )
 
     def _sync_group_combo(self, groups: list[str], preferred: str) -> str:
@@ -489,6 +830,7 @@ class LegadoSourcesWidget(QWidget):
     def _list_text(self, record: Any) -> str:
         enabled = bool(_rec_get(record, "enabled", False))
         runnable = bool(_rec_get(record, "supports_js", True))
+        uses_js = bool(_rec_get(record, "uses_js", False))
         if not runnable:
             marker = "JS不支持"
         elif enabled:
@@ -528,12 +870,15 @@ class LegadoSourcesWidget(QWidget):
         url = str(_rec_get(record, "url", "") or "")
         last_error = str(_rec_get(record, "last_error", "") or "").strip()
         runnable = bool(_rec_get(record, "supports_js", True))
+        uses_js = bool(_rec_get(record, "uses_js", False))
         enabled = bool(_rec_get(record, "enabled", False))
         self.detail_name_label.setText(name)
         self.detail_group_label.setText(f"分组：{group}")
         self.detail_url_label.setText(f"网址：{url}")
-        if runnable:
+        if runnable and not uses_js:
             self.detail_support_label.setText("规则支持状态：纯规则（可运行）")
+        elif runnable:
+            self.detail_support_label.setText("规则支持状态：含 JS 脚本（运行环境可用）")
         else:
             reason = str(_rec_get(record, "unsupported_reason", "") or "").strip()
             suffix = f"（{reason}）" if reason else ""
@@ -563,6 +908,8 @@ class LegadoSourcesWidget(QWidget):
         """Re-query plugin state and render only the current page."""
         if self._closed:
             return
+        self._reset_batch_arms()
+        self._range_anchor_row = None
         try:
             groups = list(self.plugin.legado_source_groups())
             stats = self.plugin.legado_stats()
@@ -577,7 +924,8 @@ class LegadoSourcesWidget(QWidget):
                     keyword=current["keyword"],
                     group=current["group"],
                     enabled_only=bool(current["enabled_only"]),
-                    runnable_only=bool(current["runnable_only"]),
+                    pure_only=bool(current["pure_only"]),
+                    error_only=bool(current["error_only"]),
                     offset=0,
                     limit=None,
                 )
@@ -607,6 +955,15 @@ class LegadoSourcesWidget(QWidget):
             sid = str(_rec_get(record, "source_id", "") or "")
             item = QListWidgetItem(self._list_text(record))
             item.setData(Qt.UserRole, sid)
+            item.setFlags(
+                item.flags()
+                | Qt.ItemIsUserCheckable
+                | Qt.ItemIsSelectable
+                | Qt.ItemIsEnabled
+            )
+            item.setCheckState(
+                Qt.Checked if sid in self._checked_ids else Qt.Unchecked
+            )
             self.source_list.addItem(item)
             if sid and sid == previous_selected:
                 selected_row = row
@@ -616,6 +973,8 @@ class LegadoSourcesWidget(QWidget):
             selected_row = 0
         if page_records:
             self.source_list.setCurrentRow(selected_row)
+            if self._range_anchor_row is None:
+                self._range_anchor_row = selected_row
             # setCurrentRow can be a no-op when the row was already current before
             # a clear; explicitly synchronize the detail pane in every case.
             self._on_row_changed(selected_row)
@@ -624,6 +983,7 @@ class LegadoSourcesWidget(QWidget):
             self._update_detail(None)
 
         self._update_pager(total, pages)
+        self._update_action_states()
 
     def _update_pager(self, total: int, pages: int) -> None:
         shown = self._page + 1 if total else 0
@@ -673,6 +1033,7 @@ class LegadoSourcesWidget(QWidget):
     def _on_row_changed(self, row: int) -> None:
         if self._closed:
             return
+        self._reset_selection_related_state()
         item = self.source_list.item(row) if row >= 0 else None
         sid = str(item.data(Qt.UserRole) or "") if item is not None else ""
         self._selected_source_id = sid
@@ -688,14 +1049,20 @@ class LegadoSourcesWidget(QWidget):
         on_error: Callable[[str], None] | None = None,
         *,
         only_latest: bool = True,
+        on_progress: Callable[[str, Any], None] | None = None,
     ) -> str:
         if self._closed:
             return ""
         self._task_seq += 1
         token = f"{kind}-{self._task_seq}"
-        thread = _LegadoTask(token, fn)
+        thread = _LegadoTask(token, fn, with_progress=on_progress is not None)
         thread.succeeded.connect(self._on_task_succeeded)
         thread.failed.connect(self._on_task_failed)
+        # Always connect so shutdown can detach the signal without PySide's
+        # "failed to disconnect (None)" warning on plain single-source tasks.
+        thread.progress.connect(
+            self._on_task_progress if on_progress is None else on_progress
+        )
         thread.finished.connect(lambda t=thread: self._on_thread_finished(t))
         thread.finished.connect(thread.deleteLater)
         self._tasks[token] = (kind, on_success, on_error, only_latest)
@@ -708,6 +1075,10 @@ class LegadoSourcesWidget(QWidget):
             self._tasks.pop(token, None)
             self._threads.pop(token, None)
             self._latest.pop(kind, None)
+            try:
+                thread.deleteLater()
+            except RuntimeError:
+                pass
             if on_error is not None:
                 on_error(str(exc) or "无法启动后台任务")
             return ""
@@ -752,6 +1123,14 @@ class LegadoSourcesWidget(QWidget):
         if self._closed:
             return
         self._closed = True
+        if self._batch_cancel_event is not None:
+            try:
+                self._batch_cancel_event.set()
+            except Exception:  # noqa: BLE001 - teardown must continue
+                pass
+        self._batch_cancel_event = None
+        self._batch_running = False
+        self._batch_token = ""
         try:
             self._filter_timer.stop()
         except RuntimeError:
@@ -771,6 +1150,10 @@ class LegadoSourcesWidget(QWidget):
             except (TypeError, RuntimeError):
                 pass
             try:
+                thread.progress.disconnect()
+            except (TypeError, RuntimeError):
+                pass
+            try:
                 thread.finished.disconnect()
             except (TypeError, RuntimeError):
                 pass
@@ -781,6 +1164,7 @@ class LegadoSourcesWidget(QWidget):
                 thread.quit()
             else:
                 thread.deleteLater()
+        self._update_action_states()
 
     def closeEvent(self, event: Any) -> None:  # noqa: N802 - Qt event name
         self.shutdown()
@@ -805,7 +1189,7 @@ class LegadoSourcesWidget(QWidget):
         if self._closed:
             return ""
         text = str(path)
-        self._reset_clear_armed()
+        self._reset_selection_related_state()
         self._set_status("正在后台导入本地书源文件…")
         return self._start_task(
             "legado-import-file",
@@ -825,7 +1209,7 @@ class LegadoSourcesWidget(QWidget):
             return ""
         if url is not None and target != self.url_input.text().strip():
             self.url_input.setText(target)
-        self._reset_clear_armed()
+        self._reset_selection_related_state()
         self._set_status("正在后台从链接拉取并导入书源…")
         return self._start_task(
             "legado-import-url",
@@ -855,6 +1239,7 @@ class LegadoSourcesWidget(QWidget):
     def _on_toggle_selected(self) -> None:
         if self._closed:
             return
+        self._reset_selection_related_state()
         sid = self._selected_source_id
         record = self._record_by_id(sid)
         if record is None:
@@ -887,13 +1272,13 @@ class LegadoSourcesWidget(QWidget):
     def _on_delete_selected(self) -> None:
         if self._closed:
             return
+        self._reset_selection_related_state()
         sid = self._selected_source_id
         record = self._record_by_id(sid)
         if record is None or not sid:
             self._set_status("请先选择要删除的书源。", error=True)
             return
         name = str(_rec_get(record, "name", "") or sid)
-        self._reset_clear_armed()
         try:
             removed = int(self.plugin.remove_legado_sources([sid]) or 0)
         except Exception as exc:  # noqa: BLE001
@@ -904,6 +1289,7 @@ class LegadoSourcesWidget(QWidget):
             self.reload_sources()
             return
         self._test_results.pop(sid, None)
+        self._checked_ids.discard(sid)
         self._selected_source_id = ""
         self._set_status(f"已删除书源“{name}”。")
         self.reload_sources(keep_selection=False)
@@ -995,6 +1381,394 @@ class LegadoSourcesWidget(QWidget):
                 self.detail_test_label.setText(text)
         self._set_status(text, error=True)
 
+    # ====================================================== bulk validation
+    def _on_task_progress(self, token: str, payload: Any) -> None:
+        if self._closed or not self._batch_running or token != self._batch_token:
+            return
+        data = payload if isinstance(payload, Mapping) else {}
+        completed = int(data.get("completed", 0) or 0)
+        total = int(data.get("total", 0) or 0)
+        passed = int(data.get("passed", 0) or 0)
+        failed = int(data.get("failed", 0) or 0)
+        unsupported = int(data.get("unsupported", 0) or 0)
+        name = str(data.get("name") or data.get("source_id") or "").strip() or "未知书源"
+        text = (
+            f"正在校验 {completed}/{total} · 正常 {passed} · 异常 {failed}"
+            + (f" · 不支持 {unsupported}" if unsupported else "")
+            + f" · 当前：{name}"
+        )
+        self._set_status(text, error=False)
+
+    def start_batch_test(
+        self, source_ids: Any = None, keyword: str | None = None
+    ) -> str:
+        """Validate selected (or explicit) sources concurrently; returns task token."""
+        if self._closed:
+            return ""
+        if self._batch_running:
+            self._set_status("已有批量校验正在进行，请等待完成或先停止校验。", error=True)
+            return ""
+        raw_ids = self._ordered_checked_ids() if source_ids is None else list(source_ids)
+        ids: list[str] = []
+        seen: set[str] = set()
+        for raw in raw_ids:
+            sid = str(raw or "").strip()
+            if sid and sid not in seen:
+                seen.add(sid)
+                ids.append(sid)
+        if not ids:
+            self._set_status("请先勾选要校验的书源。", error=True)
+            return ""
+        kw = (
+            self.test_keyword_input.text().strip()
+            if keyword is None
+            else str(keyword or "").strip()
+        )
+        self._reset_selection_related_state()
+        self._reset_clear_armed()
+        event = threading.Event()
+        plugin = self.plugin
+        self._batch_cancel_event = event
+        self._batch_running = True
+        self._batch_token = ""
+        self._update_action_states()
+        self._set_status(
+            f"正在后台校验 {len(ids)} 条书源（关键词：{kw or '使用书源自带关键词/测试'}）…"
+        )
+
+        def work(report: Callable[[dict[str, Any]], None]) -> Any:
+            return plugin.batch_test_legado_sources(
+                ids,
+                keyword=kw,
+                max_workers=8,
+                progress_cb=report,
+                cancel_event=event,
+            )
+
+        def done(result: Any) -> None:
+            if not self._closed:
+                self._on_batch_test_done(result)
+
+        def failed(message: str) -> None:
+            if not self._closed:
+                self._on_batch_test_failed(message)
+
+        token = self._start_task(
+            "legado-batch-test",
+            work,
+            done,
+            failed,
+            only_latest=True,
+            on_progress=self._on_task_progress,
+        )
+        if token:
+            self._batch_token = token
+        else:
+            self._batch_running = False
+            self._batch_cancel_event = None
+            self._batch_token = ""
+            self._update_action_states()
+        return token
+
+    def stop_batch_test(self) -> bool:
+        """Ask a running bulk validation to stop scheduling further sources."""
+        if self._closed or not self._batch_running or self._batch_cancel_event is None:
+            return False
+        self._batch_cancel_event.set()
+        self.stop_batch_test_btn.setEnabled(False)
+        self._set_status("正在停止校验，等待正在进行的请求结束…")
+        return True
+
+    def _on_batch_test_clicked(self) -> None:
+        self.start_batch_test()
+
+    def _on_stop_batch_test(self) -> None:
+        self.stop_batch_test()
+
+    def _on_batch_test_done(self, result: Any) -> None:
+        data = result if isinstance(result, Mapping) else {}
+        completed = int(data.get("completed", 0) or 0)
+        total = int(data.get("total", 0) or 0)
+        passed = int(data.get("passed", 0) or 0)
+        failed = int(data.get("failed", 0) or 0)
+        unsupported = int(data.get("unsupported", 0) or 0)
+        cancelled = bool(data.get("cancelled", False))
+        self._batch_running = False
+        self._batch_token = ""
+        self._batch_cancel_event = None
+        self.reload_sources()
+        self._update_action_states()
+        if cancelled:
+            text = (
+                f"校验已取消：完成 {completed}/{total} · 正常 {passed} · 异常 {failed}"
+                + (f" · 不支持 {unsupported}" if unsupported else "")
+                + "。"
+            )
+            self._set_status(text, error=False)
+        else:
+            text = (
+                f"校验完成：完成 {completed}/{total} · 正常 {passed} · 异常 {failed}"
+                + (f" · 不支持 {unsupported}" if unsupported else "")
+                + "。"
+            )
+            self._set_status(text, error=bool(failed))
+        if completed:
+            self.sourcesChanged.emit()
+
+    def _on_batch_test_failed(self, message: str) -> None:
+        self._batch_running = False
+        self._batch_token = ""
+        self._batch_cancel_event = None
+        self._update_action_states()
+        self._set_status(f"批量校验失败：{message}", error=True)
+
+    # ================================================ selected batch actions
+    def _on_enable_selected(self) -> None:
+        self._set_selected_enabled(True)
+
+    def _on_disable_selected(self) -> None:
+        self._set_selected_enabled(False)
+
+    def _set_selected_enabled(self, enabled: bool) -> bool:
+        if self._closed:
+            return False
+        ids = self._ordered_checked_ids()
+        if not ids:
+            self._set_status("请先勾选要操作的 Legado 书源。", error=True)
+            return False
+        self._reset_selection_related_state()
+        verb = "启用" if enabled else "禁用"
+        try:
+            result = self.plugin.batch_set_legado_enabled(ids, bool(enabled))
+        except Exception as exc:  # noqa: BLE001
+            self._set_status(f"批量{verb}失败：{exc}", error=True)
+            return False
+        updated = int(_rec_get(result, "updated", 0) or 0)
+        rejected = list(_rec_get(result, "rejected", []) or [])
+        missing = list(_rec_get(result, "missing", []) or [])
+        parts = [f"已{verb}所选书源 {updated} 个"]
+        if rejected:
+            parts.append(f"{len(rejected)} 个含 JS 源被拒绝")
+        if missing:
+            parts.append(f"{len(missing)} 个已不存在")
+        text = parts[0]
+        if len(parts) > 1:
+            text += "（" + "，".join(parts[1:]) + "）"
+        self._set_status(text + "。")
+        self.reload_sources()
+        if updated:
+            self.sourcesChanged.emit()
+        return True
+
+    def _on_delete_selected_sources(self) -> None:
+        if self._closed:
+            return
+        ids = self._ordered_checked_ids()
+        if not ids:
+            self._set_status("请先勾选要删除的 Legado 书源。", error=True)
+            return
+        if not self._delete_selected_armed:
+            self._reset_selection_related_state()
+            self._delete_selected_armed = True
+            self.delete_selected_btn.setText(f"确认删除({len(ids)})？")
+            self._set_status(
+                f"将永久删除所选 {len(ids)} 条 Legado 书源。再次点击“确认删除({len(ids)})？”执行删除。"
+            )
+            return
+        self._reset_selection_related_state()
+        try:
+            removed = int(self.plugin.remove_legado_sources(ids) or 0)
+        except Exception as exc:  # noqa: BLE001
+            self._set_status(f"批量删除失败：{exc}", error=True)
+            return
+        for sid in ids:
+            self._checked_ids.discard(sid)
+            self._test_results.pop(sid, None)
+        if self._selected_source_id in ids:
+            self._selected_source_id = ""
+        self._set_status(f"已删除所选 {removed} 条 Legado 书源。")
+        self.reload_sources()
+        self._update_action_states()
+        if removed:
+            self.sourcesChanged.emit()
+
+    def export_selected(
+        self, path: str | Path | None = None, source_ids: Any = None
+    ) -> str:
+        """Export checked (or explicit) raw sources as UTF-8 Legado JSON."""
+        if self._closed:
+            return ""
+        ids = self._ordered_checked_ids() if source_ids is None else [str(x) for x in source_ids]
+        if not ids:
+            self._set_status("请先勾选要导出的 Legado 书源。", error=True)
+            return ""
+        target = str(path).strip() if path is not None else ""
+        if not target:
+            filename, _selected = QFileDialog.getSaveFileName(
+                self,
+                "导出所选 Legado 书源",
+                "legado_sources_selected.json",
+                "Legado 书源 JSON (*.json);;所有文件 (*)",
+            )
+            target = str(filename or "").strip()
+            if not target:
+                self._set_status("已取消导出。")
+                return ""
+        self._reset_selection_related_state()
+        try:
+            payload = self.plugin.export_legado_sources_json(ids)
+            out = Path(target)
+            out.parent.mkdir(parents=True, exist_ok=True)
+            out.write_text(str(payload), encoding="utf-8")
+        except Exception as exc:  # noqa: BLE001
+            self._set_status(f"导出所选书源失败：{exc}", error=True)
+            return ""
+        self._set_status(f"已导出所选 {len(ids)} 条书源到：{out}")
+        return str(out)
+
+    def _on_export_selected(self) -> None:
+        self.export_selected()
+
+    def move_selected_top(self) -> int:
+        return self._move_selected("top")
+
+    def move_selected_bottom(self) -> int:
+        return self._move_selected("bottom")
+
+    def _move_selected(self, where: str) -> int:
+        if self._closed:
+            return 0
+        ids = self._ordered_checked_ids()
+        if not ids:
+            self._set_status("请先勾选要移动的 Legado 书源。", error=True)
+            return 0
+        self._reset_selection_related_state()
+        label = "置顶" if where == "top" else "置底"
+        try:
+            if where == "top":
+                moved = int(self.plugin.move_legado_sources_top(ids) or 0)
+            else:
+                moved = int(self.plugin.move_legado_sources_bottom(ids) or 0)
+        except Exception as exc:  # noqa: BLE001
+            self._set_status(f"所选书源{label}失败：{exc}", error=True)
+            return 0
+        if where == "top":
+            self._page = 0
+        self._set_status(f"已将所选 {moved} 条书源{label}。")
+        self.reload_sources()
+        if moved:
+            self.sourcesChanged.emit()
+        return moved
+
+    def _on_move_top(self) -> None:
+        self.move_selected_top()
+
+    def _on_move_bottom(self) -> None:
+        self.move_selected_bottom()
+
+    def set_selected_group(self, group: str | None = None) -> int:
+        """Assign one group to all checked sources; prompts when group is None."""
+        if self._closed:
+            return 0
+        ids = self._ordered_checked_ids()
+        if not ids:
+            self._set_status("请先勾选要分组的 Legado 书源。", error=True)
+            return 0
+        if group is None:
+            group, accepted = QInputDialog.getText(
+                self,
+                "批量分组",
+                "输入新的分组名称（留空表示未分组）：",
+                QLineEdit.Normal,
+                "",
+            )
+            if not accepted:
+                self._set_status("已取消批量分组。")
+                return 0
+        value = str(group or "").strip()
+        self._reset_selection_related_state()
+        try:
+            updated = int(self.plugin.set_legado_sources_group(ids, value) or 0)
+        except Exception as exc:  # noqa: BLE001
+            self._set_status(f"批量分组失败：{exc}", error=True)
+            return 0
+        label = value or "未分组"
+        self._set_status(f"已将所选 {updated} 条书源移到分组“{label}”。")
+        self.reload_sources()
+        if updated:
+            self.sourcesChanged.emit()
+        return updated
+
+    def _on_group_selected(self) -> None:
+        self.set_selected_group()
+
+    # ============================================ abnormal source cleanup
+    def _error_source_ids(self) -> list[str]:
+        records = self.plugin.list_legado_sources(
+            error_only=True, offset=0, limit=None
+        )
+        ids: list[str] = []
+        for record in records:
+            sid = str(_rec_get(record, "source_id", "") or "")
+            if sid:
+                ids.append(sid)
+        return ids
+
+    def _on_disable_error_sources(self) -> None:
+        if self._closed:
+            return
+        self._reset_selection_related_state()
+        try:
+            ids = self._error_source_ids()
+            if not ids:
+                self._set_status("当前没有异常书源。")
+                return
+            result = self.plugin.batch_set_legado_enabled(ids, False) if ids else {}
+        except Exception as exc:  # noqa: BLE001
+            self._set_status(f"禁用异常书源失败：{exc}", error=True)
+            return
+        changed = int(_rec_get(result, "updated", 0) or 0)
+        self._set_status(f"已禁用全部异常源 {len(ids)} 条（其中 {changed} 条由已启用变为禁用）。")
+        self.reload_sources()
+        if changed or ids:
+            self.sourcesChanged.emit()
+
+    def _on_delete_error_sources(self) -> None:
+        if self._closed:
+            return
+        if not self._delete_errors_armed:
+            self._reset_selection_related_state()
+            try:
+                ids = self._error_source_ids()
+            except Exception as exc:  # noqa: BLE001
+                self._set_status(f"读取异常书源失败：{exc}", error=True)
+                return
+            if not ids:
+                self._set_status("当前没有异常书源。")
+                return
+            self._delete_errors_armed = True
+            self.delete_errors_btn.setText(f"确认删除异常({len(ids)})？")
+            self._set_status(
+                f"将永久删除全部 {len(ids)} 条异常书源。再次点击“{self.delete_errors_btn.text()}”确认执行。"
+            )
+            return
+        self._reset_selection_related_state()
+        try:
+            ids = self._error_source_ids()
+            removed = int(self.plugin.remove_legado_sources(ids) or 0) if ids else 0
+        except Exception as exc:  # noqa: BLE001
+            self._set_status(f"删除异常书源失败：{exc}", error=True)
+            return
+        for sid in ids:
+            self._checked_ids.discard(sid)
+            self._test_results.pop(sid, None)
+        if self._selected_source_id in ids:
+            self._selected_source_id = ""
+        self._set_status(f"已删除全部异常源 {removed} 条。")
+        self.reload_sources()
+        if removed:
+            self.sourcesChanged.emit()
+
     # ========================================================== batch actions
     def _current_page_records(self) -> list[Any]:
         start = self._page * PAGE_SIZE
@@ -1003,16 +1777,18 @@ class LegadoSourcesWidget(QWidget):
     def _on_enable_page_runnable(self) -> None:
         if self._closed:
             return
+        self._reset_selection_related_state()
         ids: list[str] = []
         for record in self._current_page_records():
-            if bool(_rec_get(record, "supports_js", True)):
+            if bool(_rec_get(record, "supports_js", True)) and not bool(
+                _rec_get(record, "uses_js", False)
+            ):
                 sid = str(_rec_get(record, "source_id", "") or "")
                 if sid:
                     ids.append(sid)
         if not ids:
             self._set_status("本页没有可启用的纯规则书源。", error=True)
             return
-        self._reset_clear_armed()
         try:
             result = self.plugin.batch_set_legado_enabled(ids, True)
         except Exception as exc:  # noqa: BLE001
@@ -1032,7 +1808,7 @@ class LegadoSourcesWidget(QWidget):
     def _on_disable_all(self) -> None:
         if self._closed:
             return
-        self._reset_clear_armed()
+        self._reset_selection_related_state()
         try:
             enabled_records = list(
                 self.plugin.list_legado_sources(
@@ -1061,6 +1837,7 @@ class LegadoSourcesWidget(QWidget):
         if self._closed:
             return
         if not self._clear_armed:
+            self._reset_batch_arms()
             try:
                 stats = self.plugin.legado_stats()
                 total = int(_rec_get(stats, "total", 0) or 0)
@@ -1083,8 +1860,10 @@ class LegadoSourcesWidget(QWidget):
             self._set_status(f"清空书源失败：{exc}", error=True)
             return
         self._test_results.clear()
+        self._checked_ids.clear()
         self._selected_source_id = ""
         self._page = 0
         self._set_status(f"已清空全部 {removed} 条 Legado 书源。")
         self.reload_sources(keep_selection=False)
+        self._update_action_states()
         self.sourcesChanged.emit()

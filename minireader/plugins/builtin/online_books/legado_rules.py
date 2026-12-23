@@ -1,4 +1,4 @@
-"""Legado-compatible book source rule engine (pure Python, no JS execution).
+"""Legado-compatible book source rule engine (pure Python with optional V8 JS).
 
 Supported subset
 ----------------
@@ -10,8 +10,9 @@ Supported subset
   starting with ``$`` and ``##regex##replacement`` cleanup.
 * Search, book info, table of contents pagination and chapter content pages.
 
-Anything containing ``@js:`` / ``<js>`` is flagged by :func:`source_uses_js` and
-is never executed.  Sources using JavaScript are skipped by the channel layer.
+Rules using ``@js:`` / ``<js>`` / complex ``{{ ... }}`` expressions are run in
+the sandboxed bridge in :mod:`.legado_js`.  When the optional JS runtime is
+missing those rules fail with a clear ``unsupported_js`` error.
 """
 
 from __future__ import annotations
@@ -25,6 +26,7 @@ from typing import Any, Mapping
 
 from .channels.base import ChannelError
 from .models import OnlineBookMeta, OnlineChapter
+from . import legado_js as _legado_js
 
 try:  # BeautifulSoup is available in the bundled environment; keep a clear error otherwise.
     from bs4 import BeautifulSoup, NavigableString, Tag
@@ -34,10 +36,123 @@ except Exception:  # pragma: no cover - graceful alternative
     Tag = ()  # type: ignore[assignment]
 
 _JS_RE = re.compile(r"@js\s*:|<js(?:\s|>)", re.IGNORECASE)
+_JS_TAG_RE = re.compile(r"<js(?:\s[^>]*)?>(.*?)</js\s*>", re.IGNORECASE | re.DOTALL)
+_JS_OPEN_RE = re.compile(r"<js(?:\s[^>]*)?>", re.IGNORECASE)
+_INLINE_TEMPLATE_RE = re.compile(r"\{\{\s*([^{}]+?)\s*\}\}")
+_INLINE_JS_CHAIN_RE = re.compile(r"^(.*?)\{\{\s*([^{}]+?)\s*\}\}$", re.DOTALL)
+_SIMPLE_TEMPLATE_NAMES = frozenset({"key", "page", "page-1"})
 _RULE_FIELDS = (
-    "searchUrl", "exploreUrl", "ruleSearch", "ruleBookInfo", "ruleToc", "ruleContent",
+    "searchUrl", "ruleSearch", "ruleBookInfo", "ruleToc", "ruleContent",
 )
 _ATTRS = {"text", "textNodes", "ownText", "html", "href", "src", "content", "value"}
+
+
+def js_engine_available() -> bool:
+    """Return whether the optional JS engine can execute source scripts now."""
+    return bool(_legado_js.js_engine_available())
+
+
+def eval_js(script: str, **kwargs: Any) -> Any:
+    """Module-level delegation seam used by rule evaluation and tests."""
+    return _legado_js.eval_js(script, **kwargs)
+
+
+def _inline_template_has_js(text: str) -> bool:
+    return any(
+        match.group(1).strip() not in _SIMPLE_TEMPLATE_NAMES
+        for match in _INLINE_TEMPLATE_RE.finditer(str(text or ""))
+    )
+
+
+def _inline_js_chain_parts(core: str) -> tuple[str, str] | None:
+    """Split a value-producing ``prefix@{{ expression }}`` rule chain.
+
+    A template embedded in a selector (for example ``a[href="{{id}}"]``) is
+    not a value chain and returns ``None`` so the selector-expansion path can
+    handle it.
+    """
+    match = _INLINE_JS_CHAIN_RE.match(core.strip())
+    if match is None:
+        return None
+    prefix = match.group(1).strip()
+    if prefix.endswith("@"):
+        prefix = prefix[:-1].rstrip()
+    return prefix, match.group(2).strip()
+
+
+def _text_has_js(value: str) -> bool:
+    return bool(_JS_RE.search(value) or _inline_template_has_js(value))
+
+
+def _ensure_js_runtime() -> None:
+    if not js_engine_available():
+        raise ChannelError(
+            _legado_js.JS_RUNTIME_UNAVAILABLE_MESSAGE, "unsupported_js", "legado"
+        )
+
+
+def _js_state_for(
+    source: Mapping[str, Any] | None, js_state: Any = None
+) -> Any:
+    return _legado_js.build_js_state(source, js_state)
+
+
+def _js_call(
+    script: str,
+    *,
+    result: Any,
+    base_url: str,
+    source: Mapping[str, Any] | None,
+    js_state: Any,
+    http_client: Any,
+    key: str = "",
+    page: int = 1,
+) -> Any:
+    _ensure_js_runtime()
+    return eval_js(
+        script,
+        result=result,
+        base_url=base_url,
+        key=str(key or ""),
+        page=int(page),
+        source=source,
+        state=js_state,
+        http_client=http_client,
+    )
+
+
+def _js_value_text(value: Any) -> str:
+    if value is None:
+        return ""
+    if isinstance(value, bool):
+        return "true" if value else "false"
+    if isinstance(value, (list, tuple)):
+        return "\n".join(part for part in (_js_value_text(item) for item in value) if part)
+    if isinstance(value, Mapping):
+        return json.dumps(value, ensure_ascii=False)
+    return str(value)
+
+
+def _js_value_values(value: Any) -> list[Any]:
+    if value is None:
+        return []
+    if isinstance(value, (list, tuple)):
+        return list(value)
+    return [value]
+
+
+def _fallback_precedes_js(rule: str) -> bool:
+    """True for ``python_part || @js:...`` style fallbacks.
+
+    A ``||`` before the first JS marker separates ordinary rule alternatives;
+    only the alternative containing JS should be sent to the JS bridge.
+    ``||`` inside a JS expression is not affected because the JS marker comes
+    first there.
+    """
+    marker = _JS_RE.search(rule)
+    if marker is None:
+        return False
+    return rule.find("||", 0, marker.start()) != -1
 
 
 def source_uses_js(source: Mapping[str, Any]) -> bool:
@@ -51,6 +166,11 @@ def source_uses_js(source: Mapping[str, Any]) -> bool:
 
 
 def _contains_js(value: Any) -> bool:
+    # Capability detection follows explicit executable JS markers only.  Plain
+    # ``{{...}}`` templates are common for URL placeholders (including JSON
+    # path lookups) and are not a reliable signal that a script runtime is
+    # required; they are still evaluated by the JS path at runtime when a
+    # complex expression is present.
     if isinstance(value, str):
         return bool(_JS_RE.search(value))
     if isinstance(value, Mapping):
@@ -114,7 +234,58 @@ def _split_template_options(template: str) -> tuple[str, dict[str, Any]]:
     return text, {}
 
 
-def _render_template(text: str, *, key: str, page: int, charset: str, is_url: bool) -> str:
+def _evaluate_js_template(
+    text: str,
+    *,
+    key: str,
+    page: int,
+    base_url: str,
+    source: Mapping[str, Any] | None,
+    js_state: Any,
+    http_client: Any,
+) -> str:
+    state = _js_state_for(source, js_state)
+
+    def call(script: str) -> str:
+        value = _js_call(
+            script,
+            result="",
+            base_url=base_url,
+            source=source,
+            js_state=state,
+            http_client=http_client,
+            key=key,
+            page=page,
+        )
+        return _js_value_text(value)
+
+    stripped = text.strip()
+    directive = re.match(r"(?is)^@js\s*:\s*(.*)$", stripped)
+    if directive:
+        return call(directive.group(1))
+    updated = _JS_TAG_RE.sub(lambda match: call(match.group(1)), text)
+    if _inline_template_has_js(updated):
+        updated = _INLINE_TEMPLATE_RE.sub(
+            lambda match: call(match.group(1))
+            if match.group(1).strip() not in _SIMPLE_TEMPLATE_NAMES
+            else match.group(0),
+            updated,
+        )
+    return updated
+
+
+def _render_template(
+    text: str,
+    *,
+    key: str,
+    page: int,
+    charset: str,
+    is_url: bool,
+    base_url: str = "",
+    source: Mapping[str, Any] | None = None,
+    js_state: Any = None,
+    http_client: Any = None,
+) -> str:
     try:
         enc = charset or "utf-8"
         encoded_key = urllib.parse.quote(str(key), safe="", encoding=enc, errors="strict")
@@ -134,7 +305,18 @@ def _render_template(text: str, *, key: str, page: int, charset: str, is_url: bo
             return str(max(0, int(page) - 1))
         return match.group(0)
 
-    return re.sub(r"\{\{\s*([^{}]+?)\s*\}\}", replace, text or "")
+    rendered = re.sub(r"\{\{\s*([^{}]+?)\s*\}\}", replace, text or "")
+    if _JS_RE.search(rendered) or _inline_template_has_js(rendered):
+        return _evaluate_js_template(
+            rendered,
+            key=key,
+            page=int(page),
+            base_url=base_url,
+            source=source,
+            js_state=js_state,
+            http_client=http_client,
+        )
+    return rendered
 
 
 def build_request(
@@ -143,6 +325,9 @@ def build_request(
     *,
     key: str = "",
     page: int = 1,
+    source: Mapping[str, Any] | None = None,
+    js_state: Any = None,
+    http_client: Any = None,
 ) -> RequestSpec:
     """Build an HTTP request from a Legado URL template.
 
@@ -155,8 +340,16 @@ def build_request(
         raise ChannelError("书源请求地址为空", "invalid_url")
     charset = str(options.get("charset") or "").strip()
     rendered_url = _render_template(
-        url_template, key=key, page=page, charset=charset, is_url=True
-    )
+        url_template,
+        key=key,
+        page=page,
+        charset=charset,
+        is_url=True,
+        base_url=base_url,
+        source=source,
+        js_state=js_state,
+        http_client=http_client,
+    ).strip()
     if rendered_url.startswith("//"):
         scheme = urllib.parse.urlsplit(base_url).scheme or "https"
         rendered_url = f"{scheme}:{rendered_url}"
@@ -170,12 +363,35 @@ def build_request(
     body = None
     if body_raw is not None:
         body = _render_template(
-            str(body_raw), key=key, page=page, charset=charset, is_url=False
+            str(body_raw),
+            key=key,
+            page=page,
+            charset=charset,
+            is_url=False,
+            base_url=base_url,
+            source=source,
+            js_state=js_state,
+            http_client=http_client,
         )
     raw_headers = options.get("headers")
     headers: dict[str, str] = {}
     if isinstance(raw_headers, Mapping):
-        headers = {str(k): str(v) for k, v in raw_headers.items()}
+        headers = {}
+        for header_key, header_value in raw_headers.items():
+            value_text = str(header_value)
+            if _JS_RE.search(value_text) or "{{" in value_text:
+                value_text = _render_template(
+                    value_text,
+                    key=key,
+                    page=page,
+                    charset=charset,
+                    is_url=False,
+                    base_url=base_url,
+                    source=source,
+                    js_state=js_state,
+                    http_client=http_client,
+                )
+            headers[str(header_key)] = value_text
     if method == "POST" and body is not None and not any(k.lower() == "content-type" for k in headers):
         headers["Content-Type"] = "application/x-www-form-urlencoded"
     return RequestSpec(url=rendered_url, method=method, body=body, headers=headers, charset=charset)
@@ -346,23 +562,37 @@ def _node_value(node: Any, modifier: str | None) -> Any:
     return ""
 
 
-def _split_suffix(segment: str) -> tuple[str, list[str], int | None]:
+def _split_suffix(segment: str) -> tuple[str, list[str], tuple[int, ...] | None]:
     core = segment
     exclusions: list[str] = []
-    index: str | None = None
+    indices: tuple[int, ...] | None = None
     while True:
         match = re.search(r"!([-\d:]+)$", core)
         if not match:
             break
         exclusions.insert(0, match.group(1))
         core = core[: match.start()]
-    match = re.search(r"^(.+?)\.(-?\d+)$", core)
-    if match:
-        core, index = match.group(1), match.group(2)
-    return core, exclusions, int(index) if index is not None else None
+    # Legado's default-rule suffix supports a single index (``.0`` /
+    # ``.-1``) and a colon-separated sequence of signed indices
+    # (``.1:2:3`` / ``.0:-1``).  Multiple dots belong to real class selectors
+    # such as ``class.book.top`` and must not be consumed here.
+    multi = re.search(r"^(.+?)\.([+-]?\d+(?::[+-]?\d+)+)$", core)
+    if multi:
+        core = multi.group(1)
+        indices = tuple(int(part) for part in multi.group(2).split(":"))
+        return core, exclusions, indices
+    single = re.search(r"^(.+?)\.([+-]?\d+)$", core)
+    if single:
+        core = single.group(1)
+        indices = (int(single.group(2)),)
+    return core, exclusions, indices
 
 
-def _apply_slice(values: list[Any], exclusions: list[str], index: int | None) -> list[Any]:
+def _apply_slice(
+    values: list[Any],
+    exclusions: list[str],
+    index: int | tuple[int, ...] | list[int] | None,
+) -> list[Any]:
     total = len(values)
     excluded: set[int] = set()
     for token in exclusions:
@@ -377,12 +607,21 @@ def _apply_slice(values: list[Any], exclusions: list[str], index: int | None) ->
             if 0 <= resolved < total:
                 excluded.add(resolved)
     result = [value for i, value in enumerate(values) if i not in excluded]
-    if index is not None:
+    if index is None:
+        return result
+    if isinstance(index, int):
+        requested = (index,)
+    else:
+        requested = tuple(index)
+    selected: list[Any] = []
+    for raw in requested:
         try:
-            return [result[index]]
-        except IndexError:
-            return []
-    return result
+            position = int(raw)
+        except (TypeError, ValueError):
+            continue
+        if -len(result) <= position < len(result):
+            selected.append(result[position])
+    return selected
 
 
 def _select_nodes(current: list[Any], core: str) -> list[Any]:
@@ -678,10 +917,374 @@ def _eval_rule_values(root: Any, rule: str) -> list[Any]:
     return current
 
 
-def extract_elements(node: Any, rule: str, *, base_url: str = "") -> list[Any]:
+def _js_initial_result(node: Any, mode: str = "text") -> Any:
+    """The value of ``result`` before the first rule segment has run."""
+    if isinstance(node, Mapping) or isinstance(node, (list, tuple)):
+        try:
+            return json.dumps(node, ensure_ascii=False, default=str)
+        except (TypeError, ValueError):
+            return str(node)
+    if node is None:
+        return ""
+    return str(node)
+
+
+def _js_prefix_value(
+    node: Any,
+    prefix: str,
+    *,
+    mode: str,
+    base_url: str,
+    source: Mapping[str, Any] | None,
+    js_state: Any,
+    http_client: Any,
+    key: str = "",
+    page: int = 1,
+) -> Any:
+    if not prefix:
+        return _js_initial_result(node, mode)
+    context = dict(
+        base_url=base_url,
+        source=source,
+        js_state=js_state,
+        http_client=http_client,
+        key=key,
+        page=page,
+    )
+    if mode == "text":
+        return extract_text(node, prefix, **context)
+    if mode == "texts":
+        return extract_texts(node, prefix, **context)
+    if mode == "list":
+        values = extract_list(node, prefix, **context)
+    else:
+        values = extract_elements(node, prefix, **context)
+    converted: list[Any] = []
+    for value in values:
+        if isinstance(value, Mapping):
+            converted.append(dict(value))
+        elif isinstance(value, (list, tuple)):
+            converted.append([str(item) for item in value])
+        elif isinstance(value, (str, int, float, bool)) or value is None:
+            converted.append(value)
+        else:
+            converted.append(str(value))
+    return converted
+
+
+def _expand_inline_rule(
+    rule: str,
+    *,
+    node: Any,
+    mode: str,
+    base_url: str,
+    source: Mapping[str, Any] | None,
+    js_state: Any,
+    http_client: Any,
+    key: str = "",
+    page: int = 1,
+) -> str:
+    state = _js_state_for(source, js_state)
+    initial = _js_initial_result(node, mode)
+
+    def replace(match: re.Match[str]) -> str:
+        expression = match.group(1).strip()
+        if expression == "key":
+            return str(key or "")
+        if expression == "page":
+            return str(int(page))
+        if expression == "page-1":
+            return str(max(0, int(page) - 1))
+        value = _js_call(
+            expression,
+            result=initial,
+            base_url=base_url,
+            source=source,
+            js_state=state,
+            http_client=http_client,
+            key=key,
+            page=page,
+        )
+        return _js_value_text(value)
+
+    return _INLINE_TEMPLATE_RE.sub(replace, rule)
+
+
+def _finish_js_result(
+    js_value: Any,
+    *,
+    mode: str,
+    suffix: str,
+    pattern: str,
+    replacement: str,
+    first_only: bool,
+    base_url: str,
+    source: Mapping[str, Any] | None,
+    js_state: Any,
+    http_client: Any,
+    key: str = "",
+    page: int = 1,
+) -> Any:
+    context = dict(
+        base_url=base_url,
+        source=source,
+        js_state=js_state,
+        http_client=http_client,
+        key=key,
+        page=page,
+    )
+    raw_text = _js_value_text(js_value)
+    if suffix:
+        next_rule = suffix if suffix.lower().startswith("@js") else suffix.lstrip("@")
+        if mode == "text":
+            value_text = extract_text(raw_text, next_rule, **context)
+            if pattern:
+                value_text = _clean_text(
+                    _apply_cleanup(value_text, pattern, replacement, first_only)
+                )
+            return _clean_text(value_text)
+        if mode == "texts":
+            out = extract_texts(raw_text, next_rule, **context)
+            if pattern:
+                out = [
+                    _clean_text(_apply_cleanup(item, pattern, replacement, first_only))
+                    for item in out
+                ]
+            return [item for item in out if item]
+        if mode == "list":
+            out_values = extract_list(raw_text, next_rule, **context)
+        else:
+            out_values = extract_elements(raw_text, next_rule, **context)
+        if pattern:
+            out_values = [
+                _clean_text(
+                    _apply_cleanup(_js_value_text(item), pattern, replacement, first_only)
+                )
+                for item in out_values
+            ]
+        return out_values
+    if mode == "text":
+        value_text = raw_text
+        if pattern:
+            value_text = _apply_cleanup(value_text, pattern, replacement, first_only)
+        return _clean_text(value_text)
+    if mode == "texts":
+        values = [_js_value_text(item) for item in _js_value_values(js_value)]
+        if pattern:
+            values = [_apply_cleanup(item, pattern, replacement, first_only) for item in values]
+        return [_clean_text(item) for item in values if _clean_text(item)]
+    values = _js_value_values(js_value)
+    if pattern:
+        values = [
+            _apply_cleanup(_js_value_text(item), pattern, replacement, first_only)
+            for item in values
+        ]
+    return values
+
+
+def _extract_js_chain(
+    node: Any,
+    rule: str,
+    *,
+    mode: str,
+    base_url: str,
+    source: Mapping[str, Any] | None,
+    js_state: Any,
+    http_client: Any,
+    key: str = "",
+    page: int = 1,
+) -> Any:
+    """Evaluate a rule chain containing ``@js:`` / ``<js>...</js>``.
+
+    Returns ``None`` when the rule actually has no JS segment (for example an
+    ``@js:`` text appears only inside a cleanup regex).
+    """
+    core, pattern, replacement, first_only = _split_cleanup(rule.strip())
+    state = _js_state_for(source, js_state)
+    at_match = re.search(r"@js\s*:", core, re.IGNORECASE)
+    tag_match = _JS_TAG_RE.search(core)
+    if at_match is None and tag_match is None:
+        inline_parts = _inline_js_chain_parts(core)
+        if inline_parts is None:
+            return None
+        prefix, expression = inline_parts
+        initial = _js_prefix_value(
+            node,
+            prefix,
+            mode=mode,
+            base_url=base_url,
+            source=source,
+            js_state=state,
+            http_client=http_client,
+            key=key,
+            page=page,
+        )
+        js_value = _js_call(
+            expression,
+            result=initial,
+            base_url=base_url,
+            source=source,
+            js_state=state,
+            http_client=http_client,
+            key=key,
+            page=page,
+        )
+        return _finish_js_result(
+            js_value,
+            mode=mode,
+            suffix="",
+            pattern=pattern,
+            replacement=replacement,
+            first_only=first_only,
+            base_url=base_url,
+            source=source,
+            js_state=state,
+            http_client=http_client,
+            key=key,
+            page=page,
+        )
+    if at_match is not None and (tag_match is None or at_match.start() < tag_match.start()):
+        prefix = core[: at_match.start()].strip()
+        if prefix.endswith("@"):
+            prefix = prefix[:-1].rstrip()
+        initial = _js_prefix_value(
+            node,
+            prefix,
+            mode=mode,
+            base_url=base_url,
+            source=source,
+            js_state=state,
+            http_client=http_client,
+            key=key,
+            page=page,
+        )
+        js_value = _js_call(
+            core[at_match.end() :],
+            result=initial,
+            base_url=base_url,
+            source=source,
+            js_state=state,
+            http_client=http_client,
+            key=key,
+            page=page,
+        )
+        return _finish_js_result(
+            js_value,
+            mode=mode,
+            suffix="",
+            pattern=pattern,
+            replacement=replacement,
+            first_only=first_only,
+            base_url=base_url,
+            source=source,
+            js_state=state,
+            http_client=http_client,
+            key=key,
+            page=page,
+        )
+    if tag_match is not None:
+        prefix = core[: tag_match.start()].strip()
+        if prefix.endswith("@"):
+            prefix = prefix[:-1].rstrip()
+        initial = _js_prefix_value(
+            node,
+            prefix,
+            mode=mode,
+            base_url=base_url,
+            source=source,
+            js_state=state,
+            http_client=http_client,
+            key=key,
+            page=page,
+        )
+        js_value = _js_call(
+            tag_match.group(1),
+            result=initial,
+            base_url=base_url,
+            source=source,
+            js_state=state,
+            http_client=http_client,
+            key=key,
+            page=page,
+        )
+        suffix = core[tag_match.end() :].strip()
+        return _finish_js_result(
+            js_value,
+            mode=mode,
+            suffix=suffix,
+            pattern=pattern,
+            replacement=replacement,
+            first_only=first_only,
+            base_url=base_url,
+            source=source,
+            js_state=state,
+            http_client=http_client,
+            key=key,
+            page=page,
+        )
+    return None
+
+
+def extract_elements(
+    node: Any,
+    rule: str,
+    *,
+    base_url: str = "",
+    source: Mapping[str, Any] | None = None,
+    js_state: Any = None,
+    http_client: Any = None,
+    key: str = "",
+    page: int = 1,
+) -> list[Any]:
     """Evaluate a field rule on a node and return raw values / Tags."""
     if not isinstance(rule, str) or not rule.strip():
         return []
+    if _fallback_precedes_js(rule):
+        last_values: list[Any] = []
+        for alt in rule.split("||"):
+            alt = alt.strip()
+            if not alt:
+                continue
+            values = extract_elements(
+                node,
+                alt,
+                base_url=base_url,
+                source=source,
+                js_state=js_state,
+                http_client=http_client,
+                key=key,
+                page=page,
+            )
+            if any(_tag_text(value).strip() for value in values):
+                return values
+            last_values = values
+        return last_values
+    if _JS_RE.search(rule) or _inline_template_has_js(rule):
+        js_result = _extract_js_chain(
+            node,
+            rule,
+            mode="elements",
+            base_url=base_url,
+            source=source,
+            js_state=js_state,
+            http_client=http_client,
+            key=key,
+            page=page,
+        )
+        if js_result is not None:
+            return list(js_result)
+    if _inline_template_has_js(rule):
+        rule = _expand_inline_rule(
+            rule,
+            node=node,
+            mode="elements",
+            base_url=base_url,
+            source=source,
+            js_state=js_state,
+            http_client=http_client,
+            key=key,
+            page=page,
+        )
     alternatives = rule.split("||")
     last_values: list[Any] = []
     for alt in alternatives:
@@ -691,7 +1294,18 @@ def extract_elements(node: Any, rule: str, *, base_url: str = "") -> list[Any]:
         if "&&" in alt:
             values: list[Any] = []
             for piece in alt.split("&&"):
-                values.extend(extract_elements(node, piece, base_url=base_url))
+                values.extend(
+                    extract_elements(
+                        node,
+                        piece,
+                        base_url=base_url,
+                        source=source,
+                        js_state=js_state,
+                        http_client=http_client,
+                        key=key,
+                        page=page,
+                    )
+                )
             if any(_tag_text(v).strip() for v in values):
                 return values
             last_values = values
@@ -703,7 +1317,17 @@ def extract_elements(node: Any, rule: str, *, base_url: str = "") -> list[Any]:
     return last_values
 
 
-def extract_list(node: Any, rule: str, *, base_url: str = "") -> list[Any]:
+def extract_list(
+    node: Any,
+    rule: str,
+    *,
+    base_url: str = "",
+    source: Mapping[str, Any] | None = None,
+    js_state: Any = None,
+    http_client: Any = None,
+    key: str = "",
+    page: int = 1,
+) -> list[Any]:
     """Evaluate a Legado list rule and return the selected nodes/values.
 
     A leading ``-`` reverses the resulting list, matching Legado's list-rule
@@ -716,19 +1340,98 @@ def extract_list(node: Any, rule: str, *, base_url: str = "") -> list[Any]:
     reverse = text.startswith("-")
     if reverse:
         text = text[1:].strip()
-    values = extract_elements(node, text, base_url=base_url)
+    if (_JS_RE.search(text) or _inline_template_has_js(text)) and not _fallback_precedes_js(text):
+        js_result = _extract_js_chain(
+            node,
+            text,
+            mode="list",
+            base_url=base_url,
+            source=source,
+            js_state=js_state,
+            http_client=http_client,
+            key=key,
+            page=page,
+        )
+        values = list(js_result) if js_result is not None else []
+    else:
+        values = extract_elements(
+            node,
+            text,
+            base_url=base_url,
+            source=source,
+            js_state=js_state,
+            http_client=http_client,
+            key=key,
+            page=page,
+        )
     return list(reversed(values)) if reverse else values
 
 
-def extract_text(node: Any, rule: str, *, base_url: str = "") -> str:
+def extract_text(
+    node: Any,
+    rule: str,
+    *,
+    base_url: str = "",
+    source: Mapping[str, Any] | None = None,
+    js_state: Any = None,
+    http_client: Any = None,
+    key: str = "",
+    page: int = 1,
+) -> str:
     """Evaluate a field rule and return a cleaned text value."""
     if not isinstance(rule, str) or not rule.strip():
         return ""
+    if _fallback_precedes_js(rule):
+        last_text = ""
+        for alt in rule.split("||"):
+            alt = alt.strip()
+            if not alt:
+                continue
+            value = extract_text(
+                node,
+                alt,
+                base_url=base_url,
+                source=source,
+                js_state=js_state,
+                http_client=http_client,
+                key=key,
+                page=page,
+            )
+            if value:
+                return value
+            last_text = value
+        return last_text
+    if _JS_RE.search(rule) or _inline_template_has_js(rule):
+        js_result = _extract_js_chain(
+            node,
+            rule,
+            mode="text",
+            base_url=base_url,
+            source=source,
+            js_state=js_state,
+            http_client=http_client,
+            key=key,
+            page=page,
+        )
+        if js_result is not None:
+            return str(js_result)
+    if _inline_template_has_js(rule):
+        rule = _expand_inline_rule(
+            rule,
+            node=node,
+            mode="text",
+            base_url=base_url,
+            source=source,
+            js_state=js_state,
+            http_client=http_client,
+            key=key,
+            page=page,
+        )
     if isinstance(node, Mapping) and not rule.strip().startswith("$"):
         # JSON item fields are occasionally addressed by bare property name.
-        key = rule.strip()
-        if key in node and not key.startswith((".", "#", "[")):
-            return _tag_text(node.get(key))
+        name = rule.strip()
+        if name in node and not name.startswith((".", "#", "[")):
+            return _tag_text(node.get(name))
     alternatives = rule.split("||")
     last_text = ""
     for alt in alternatives:
@@ -738,9 +1441,8 @@ def extract_text(node: Any, rule: str, *, base_url: str = "") -> str:
         core, pattern, replacement, first_only = _split_cleanup(alt)
         if "&&" in core:
             pieces: list[str] = []
-            core_with_cleanup = core
             # evaluate each piece before cleanup
-            for piece in core_with_cleanup.split("&&"):
+            for piece in core.split("&&"):
                 values = _eval_rule_values(node, piece) if piece.strip() else []
                 text = ""
                 for value in values:
@@ -767,10 +1469,66 @@ def extract_text(node: Any, rule: str, *, base_url: str = "") -> str:
     return last_text
 
 
-def extract_texts(node: Any, rule: str, *, base_url: str = "") -> list[str]:
+def extract_texts(
+    node: Any,
+    rule: str,
+    *,
+    base_url: str = "",
+    source: Mapping[str, Any] | None = None,
+    js_state: Any = None,
+    http_client: Any = None,
+    key: str = "",
+    page: int = 1,
+) -> list[str]:
     """Extract every non-empty text value matching *rule*."""
     if not isinstance(rule, str) or not rule.strip():
         return []
+    if _fallback_precedes_js(rule):
+        last_result: list[str] = []
+        for alt in rule.split("||"):
+            alt = alt.strip()
+            if not alt:
+                continue
+            values = extract_texts(
+                node,
+                alt,
+                base_url=base_url,
+                source=source,
+                js_state=js_state,
+                http_client=http_client,
+                key=key,
+                page=page,
+            )
+            if values:
+                return values
+            last_result = values
+        return last_result
+    if _JS_RE.search(rule) or _inline_template_has_js(rule):
+        js_result = _extract_js_chain(
+            node,
+            rule,
+            mode="texts",
+            base_url=base_url,
+            source=source,
+            js_state=js_state,
+            http_client=http_client,
+            key=key,
+            page=page,
+        )
+        if js_result is not None:
+            return list(js_result)
+    if _inline_template_has_js(rule):
+        rule = _expand_inline_rule(
+            rule,
+            node=node,
+            mode="texts",
+            base_url=base_url,
+            source=source,
+            js_state=js_state,
+            http_client=http_client,
+            key=key,
+            page=page,
+        )
     last_result: list[str] = []
     for alt in rule.split("||"):
         alt = alt.strip()
@@ -826,8 +1584,25 @@ def _request_text(http_client: Any, spec: RequestSpec, *, source_id: str = "") -
     raise ChannelError("HTTP 客户端不支持当前请求方法", "network_error", "legado")
 
 
-def _fetch(http_client: Any, template: str, base_url: str, *, key: str = "", page: int = 1) -> tuple[str, str]:
-    spec = build_request(template, base_url, key=key, page=page)
+def _fetch(
+    http_client: Any,
+    template: str,
+    base_url: str,
+    *,
+    key: str = "",
+    page: int = 1,
+    source: Mapping[str, Any] | None = None,
+    js_state: Any = None,
+) -> tuple[str, str]:
+    spec = build_request(
+        template,
+        base_url,
+        key=key,
+        page=page,
+        source=source,
+        js_state=js_state,
+        http_client=http_client,
+    )
     return _request_text(http_client, spec)
 
 
@@ -841,10 +1616,30 @@ def _field_rule(holder: Any, *names: str) -> str:
     return ""
 
 
-def _resolve_field(root: Any, rule: str, base_url: str, *, for_url: bool = False) -> str:
+def _resolve_field(
+    root: Any,
+    rule: str,
+    base_url: str,
+    *,
+    for_url: bool = False,
+    source: Mapping[str, Any] | None = None,
+    js_state: Any = None,
+    http_client: Any = None,
+    key: str = "",
+    page: int = 1,
+) -> str:
     if not rule:
         return ""
-    text = extract_text(root, rule, base_url=base_url)
+    text = extract_text(
+        root,
+        rule,
+        base_url=base_url,
+        source=source,
+        js_state=js_state,
+        http_client=http_client,
+        key=key,
+        page=page,
+    )
     if for_url:
         return _abs_url(text, base_url)
     return text
@@ -865,12 +1660,12 @@ def legado_search(
     http_client: Any,
     *,
     page: int = 1,
+    js_state: Any = None,
 ) -> list[tuple[OnlineBookMeta, str]]:
     """Run a Legado search and return ``(meta, absolute_book_url)`` pairs."""
     if not isinstance(source, Mapping):
         raise ChannelError("Legado 书源格式无效", "invalid_source")
-    if source_uses_js(source):
-        raise ChannelError("含 JS 脚本（暂不支持）", "unsupported_js")
+    state = _js_state_for(source, js_state)
     base = _source_base(source)
     search_url = str(source.get("searchUrl") or "").strip()
     if not search_url:
@@ -878,10 +1673,31 @@ def legado_search(
     rule_search = source.get("ruleSearch")
     if not isinstance(rule_search, Mapping):
         raise ChannelError("书源缺少 ruleSearch", "invalid_source")
-    text, final_url = _fetch(http_client, search_url, base, key=str(query or ""), page=int(page))
+    text, final_url = _fetch(
+        http_client,
+        search_url,
+        base,
+        key=str(query or ""),
+        page=int(page),
+        source=source,
+        js_state=state,
+    )
     root = _parse_root(text)
     list_rule = _field_rule(rule_search, "bookList")
-    items = extract_list(root, list_rule, base_url=final_url) if list_rule else []
+    items = (
+        extract_list(
+            root,
+            list_rule,
+            base_url=final_url,
+            source=source,
+            js_state=state,
+            http_client=http_client,
+            key=str(query or ""),
+            page=int(page),
+        )
+        if list_rule
+        else []
+    )
     results: list[tuple[OnlineBookMeta, str]] = []
     name_rule = _field_rule(rule_search, "name")
     author_rule = _field_rule(rule_search, "author")
@@ -892,8 +1708,34 @@ def legado_search(
     book_url_rule = _field_rule(rule_search, "bookUrl")
     for item in items:
         if isinstance(item, Mapping) or isinstance(item, Tag):
-            title = _resolve_field(item, name_rule, final_url) if name_rule else ""
-            raw_book_url = _resolve_field(item, book_url_rule, final_url) if book_url_rule else ""
+            title = (
+                _resolve_field(
+                    item,
+                    name_rule,
+                    final_url,
+                    source=source,
+                    js_state=state,
+                    http_client=http_client,
+                    key=str(query or ""),
+                    page=int(page),
+                )
+                if name_rule
+                else ""
+            )
+            raw_book_url = (
+                _resolve_field(
+                    item,
+                    book_url_rule,
+                    final_url,
+                    source=source,
+                    js_state=state,
+                    http_client=http_client,
+                    key=str(query or ""),
+                    page=int(page),
+                )
+                if book_url_rule
+                else ""
+            )
             if not raw_book_url and isinstance(item, Tag):
                 link = item if getattr(item, "name", "") == "a" else item.find("a", href=True)
                 if link is not None:
@@ -901,11 +1743,18 @@ def legado_search(
             book_url = _abs_url(raw_book_url, final_url)
             if not title or not book_url:
                 continue
-            author = _resolve_field(item, author_rule, final_url)
-            category = _resolve_field(item, kind_rule, final_url)
-            latest = _resolve_field(item, last_rule, final_url)
-            intro = _resolve_field(item, intro_rule, final_url)
-            cover = _resolve_field(item, cover_rule, final_url, for_url=True)
+            field_context = dict(
+                source=source,
+                js_state=state,
+                http_client=http_client,
+                key=str(query or ""),
+                page=int(page),
+            )
+            author = _resolve_field(item, author_rule, final_url, **field_context)
+            category = _resolve_field(item, kind_rule, final_url, **field_context)
+            latest = _resolve_field(item, last_rule, final_url, **field_context)
+            intro = _resolve_field(item, intro_rule, final_url, **field_context)
+            cover = _resolve_field(item, cover_rule, final_url, for_url=True, **field_context)
             meta = OnlineBookMeta(
                 channel_id="legado",
                 remote_id=legado_source_id_for_flow(base),
@@ -933,17 +1782,19 @@ def legado_book_info(
     http_client: Any,
     *,
     meta: OnlineBookMeta | None = None,
+    js_state: Any = None,
 ) -> tuple[OnlineBookMeta, str]:
     """Fetch book detail and return ``(meta, absolute_toc_url)``."""
     if not isinstance(source, Mapping):
         raise ChannelError("Legado 书源格式无效", "invalid_source")
-    if source_uses_js(source):
-        raise ChannelError("含 JS 脚本（暂不支持）", "unsupported_js")
+    state = _js_state_for(source, js_state)
     base = _source_base(source)
     target = _abs_url(book_url, base)
     if not target:
         raise ChannelError(f"无效的书籍地址：{book_url}", "invalid_url")
-    text, final_url = _fetch(http_client, target, base)
+    text, final_url = _fetch(
+        http_client, target, base, source=source, js_state=state
+    )
     root = _parse_root(text)
     rule_info = source.get("ruleBookInfo") if isinstance(source.get("ruleBookInfo"), Mapping) else {}
     rule_toc = source.get("ruleToc") if isinstance(source.get("ruleToc"), Mapping) else {}
@@ -952,7 +1803,14 @@ def legado_book_info(
     # yields markup, so parse that back into a DOM fragment.
     init_rule = _field_rule(rule_info, "init")
     if init_rule:
-        candidates = extract_elements(root, init_rule, base_url=final_url)
+        candidates = extract_elements(
+            root,
+            init_rule,
+            base_url=final_url,
+            source=source,
+            js_state=state,
+            http_client=http_client,
+        )
         detail_root: Any = None
         for candidate in candidates:
             if isinstance(candidate, Tag) or (
@@ -964,7 +1822,10 @@ def legado_book_info(
             detail_root = _parse_html(detail_root)
         if detail_root is not None:
             root = detail_root
-    title = _resolve_field(root, _field_rule(rule_info, "name", "title"), final_url)
+    field_context = dict(source=source, js_state=state, http_client=http_client)
+    title = _resolve_field(
+        root, _field_rule(rule_info, "name", "title"), final_url, **field_context
+    )
     if not title and meta is not None:
         title = meta.title
     if not title and isinstance(root, Tag):
@@ -972,19 +1833,23 @@ def legado_book_info(
         title = _clean_text(node.get_text()) if node is not None else ""
     if not title:
         title = target
-    author = _resolve_field(root, _field_rule(rule_info, "author"), final_url)
-    category = _resolve_field(root, _field_rule(rule_info, "kind", "category"), final_url)
-    status = _resolve_field(root, _field_rule(rule_info, "status"), final_url)
-    intro = _resolve_field(root, _field_rule(rule_info, "intro"), final_url)
-    latest = _resolve_field(root, _field_rule(rule_info, "lastChapter", "latestChapter"), final_url)
-    cover = _resolve_field(root, _field_rule(rule_info, "coverUrl", "cover"), final_url, for_url=True)
-    total_raw = _resolve_field(root, _field_rule(rule_info, "totalChapters", "chapterCount"), final_url)
+    author = _resolve_field(root, _field_rule(rule_info, "author"), final_url, **field_context)
+    category = _resolve_field(root, _field_rule(rule_info, "kind", "category"), final_url, **field_context)
+    status = _resolve_field(root, _field_rule(rule_info, "status"), final_url, **field_context)
+    intro = _resolve_field(root, _field_rule(rule_info, "intro"), final_url, **field_context)
+    latest = _resolve_field(root, _field_rule(rule_info, "lastChapter", "latestChapter"), final_url, **field_context)
+    cover = _resolve_field(root, _field_rule(rule_info, "coverUrl", "cover"), final_url, for_url=True, **field_context)
+    total_raw = _resolve_field(root, _field_rule(rule_info, "totalChapters", "chapterCount"), final_url, **field_context)
     total_match = re.search(r"\d+", total_raw)
     total = int(total_match.group(0)) if total_match else 0
     toc_rule = _field_rule(rule_info, "tocUrl")
     if not toc_rule:
         toc_rule = _field_rule(rule_toc, "tocUrl")
-    raw_toc = _resolve_field(root, toc_rule, final_url, for_url=True) if toc_rule else ""
+    raw_toc = (
+        _resolve_field(root, toc_rule, final_url, for_url=True, **field_context)
+        if toc_rule
+        else ""
+    )
     toc_url = raw_toc or final_url or target
     if not _is_http_url(toc_url):
         raise ChannelError(f"无效的目录地址：{toc_url}", "invalid_url")
@@ -1007,10 +1872,25 @@ def legado_book_info(
     return result, toc_url
 
 
-def _extract_next_urls(root: Any, rule: str, base_url: str) -> list[str]:
+def _extract_next_urls(
+    root: Any,
+    rule: str,
+    base_url: str,
+    *,
+    source: Mapping[str, Any] | None = None,
+    js_state: Any = None,
+    http_client: Any = None,
+) -> list[str]:
     if not rule:
         return []
-    values = extract_elements(root, rule, base_url=base_url)
+    values = extract_elements(
+        root,
+        rule,
+        base_url=base_url,
+        source=source,
+        js_state=js_state,
+        http_client=http_client,
+    )
     urls: list[str] = []
     for value in values:
         text = _clean_text(_tag_text(value))
@@ -1033,12 +1913,12 @@ def legado_toc(
     http_client: Any,
     *,
     max_pages: int = 20,
+    js_state: Any = None,
 ) -> list[OnlineChapter]:
     """Fetch a table of contents, following bounded ``nextTocUrl`` pages."""
     if not isinstance(source, Mapping):
         raise ChannelError("Legado 书源格式无效", "invalid_source")
-    if source_uses_js(source):
-        raise ChannelError("含 JS 脚本（暂不支持）", "unsupported_js")
+    state = _js_state_for(source, js_state)
     base = _source_base(source)
     rule_toc = source.get("ruleToc")
     if not isinstance(rule_toc, Mapping):
@@ -1067,20 +1947,42 @@ def legado_toc(
         if current in visited:
             continue
         visited.add(current)
-        text, final_url = _fetch(http_client, current, base)
+        text, final_url = _fetch(
+            http_client,
+            current,
+            base,
+            source=source,
+            js_state=state,
+            page=pages_fetched + 1,
+        )
         pages_fetched += 1
         root = _parse_root(text)
-        items = extract_elements(root, list_rule, base_url=final_url)
+        items = extract_elements(
+            root,
+            list_rule,
+            base_url=final_url,
+            source=source,
+            js_state=state,
+            http_client=http_client,
+            page=pages_fetched,
+        )
         if reverse:
             items = list(reversed(items))
         for item in items:
             if not isinstance(item, (Mapping, Tag)):
                 continue
-            title = extract_text(item, name_rule, base_url=final_url) if name_rule else ""
+            item_context = dict(
+                base_url=final_url,
+                source=source,
+                js_state=state,
+                http_client=http_client,
+                page=pages_fetched,
+            )
+            title = extract_text(item, name_rule, **item_context) if name_rule else ""
             if not title and isinstance(item, Tag):
                 link = item if getattr(item, "name", "") == "a" else item.find("a")
                 title = _clean_text(link.get_text()) if link is not None else ""
-            raw_url = extract_text(item, url_rule, base_url=final_url) if url_rule else ""
+            raw_url = extract_text(item, url_rule, **item_context) if url_rule else ""
             if not raw_url and isinstance(item, Tag):
                 link = item if getattr(item, "name", "") == "a" else item.find("a", href=True)
                 if link is not None:
@@ -1088,8 +1990,8 @@ def legado_toc(
             chapter_url = _abs_url(raw_url, final_url)
             if not title or not chapter_url:
                 continue
-            vip_text = extract_text(item, vip_rule, base_url=final_url) if vip_rule else ""
-            update_text = extract_text(item, update_rule, base_url=final_url) if update_rule else ""
+            vip_text = extract_text(item, vip_rule, **item_context) if vip_rule else ""
+            update_text = extract_text(item, update_rule, **item_context) if update_rule else ""
             chapters.append(
                 OnlineChapter(
                     chapter_id=chapter_url,
@@ -1100,7 +2002,14 @@ def legado_toc(
                 )
             )
         if next_rule:
-            for url in _extract_next_urls(root, next_rule, final_url):
+            for url in _extract_next_urls(
+                root,
+                next_rule,
+                final_url,
+                source=source,
+                js_state=state,
+                http_client=http_client,
+            ):
                 if url not in visited and url not in pending:
                     pending.append(url)
     return chapters
@@ -1112,12 +2021,12 @@ def legado_content(
     http_client: Any,
     *,
     max_pages: int = 20,
+    js_state: Any = None,
 ) -> str:
     """Fetch chapter body, following bounded ``nextContentUrl`` pages."""
     if not isinstance(source, Mapping):
         raise ChannelError("Legado 书源格式无效", "invalid_source")
-    if source_uses_js(source):
-        raise ChannelError("含 JS 脚本（暂不支持）", "unsupported_js")
+    state = _js_state_for(source, js_state)
     base = _source_base(source)
     rule_content = source.get("ruleContent")
     if not isinstance(rule_content, Mapping):
@@ -1138,17 +2047,43 @@ def legado_content(
         if current in visited:
             continue
         visited.add(current)
-        text, final_url = _fetch(http_client, current, base)
+        text, final_url = _fetch(
+            http_client,
+            current,
+            base,
+            source=source,
+            js_state=state,
+            page=pages_fetched + 1,
+        )
         pages_fetched += 1
         root = _parse_root(text)
-        body = extract_text(root, content_rule, base_url=final_url) if content_rule else ""
+        body = (
+            extract_text(
+                root,
+                content_rule,
+                base_url=final_url,
+                source=source,
+                js_state=state,
+                http_client=http_client,
+                page=pages_fetched,
+            )
+            if content_rule
+            else ""
+        )
         if not body and pages_fetched == 1:
             # Some sources leave content empty only for JS-driven sites; keep clear error.
             raise ChannelError("正文规则未匹配到内容", "empty_content")
         if body:
             pieces.append(body)
         if next_rule:
-            for url in _extract_next_urls(root, next_rule, final_url):
+            for url in _extract_next_urls(
+                root,
+                next_rule,
+                final_url,
+                source=source,
+                js_state=state,
+                http_client=http_client,
+            ):
                 if url not in visited and url not in pending:
                     pending.append(url)
     result = "\n".join(piece for piece in pieces if piece)

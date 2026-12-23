@@ -293,6 +293,16 @@ _HIDDENIMPORTS = [
     "lxml.html",
     "lxml.etree",
 ]
+_BINARIES = []
+# Legado 的 JS 规则由可选的 V8 运行时执行。py_mini_racer 的扩展与 ICU 数据
+# 都不是普通 Python 模块，PyInstaller 的静态分析看不到，必须显式收集；未安装
+# 时保持可选依赖语义，不阻止最小打包。
+if importlib.util.find_spec("py_mini_racer") is not None:
+    from PyInstaller.utils.hooks import collect_data_files, collect_dynamic_libs
+
+    _HIDDENIMPORTS.append("py_mini_racer")
+    _BINARIES.extend(collect_dynamic_libs("py_mini_racer"))
+    _DATAS.extend(collect_data_files("py_mini_racer"))
 if USE_PYSIDE6 and importlib.util.find_spec("PySide6.QtWebEngineWidgets") is not None:
     _HIDDENIMPORTS.extend([
         "PySide6.QtWebEngineWidgets",
@@ -308,7 +318,7 @@ a = Analysis(
     # relative-import 问题（frozen_entry 当年只是为相对导入的 __main__.py 设的）。
     [str(ROOT / "main.py")],
     pathex=[str(ROOT)],
-    binaries=[],
+    binaries=_BINARIES,
     # 托盘图标（ui/tray.py 优先读 assets/minireader.ico，见 app_paths.resource_path）。
     # 等价于命令行 --add-data "assets/minireader.ico;assets"；不带它时托盘会退回
     # QPainter 现画的兜底图标，exe 图标和托盘图标就不一致了。

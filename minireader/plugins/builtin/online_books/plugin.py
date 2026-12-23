@@ -288,6 +288,8 @@ class OnlineBooksPlugin(PluginBase):
         group: str = "",
         enabled_only: bool = False,
         runnable_only: bool = False,
+        pure_only: bool = False,
+        error_only: bool = False,
         offset: int = 0,
         limit: int | None = 200,
     ) -> list[Any]:
@@ -297,6 +299,8 @@ class OnlineBooksPlugin(PluginBase):
             group=group,
             enabled_only=enabled_only,
             runnable_only=runnable_only,
+            pure_only=pure_only,
+            error_only=error_only,
             offset=offset,
             limit=limit,
         )
@@ -324,6 +328,44 @@ class OnlineBooksPlugin(PluginBase):
 
     def clear_legado_sources(self) -> int:
         return self._require_channel_manager().legado_store.clear_all()
+
+    def move_legado_sources_top(self, source_ids: Iterable[str]) -> int:
+        store = self._require_channel_manager().legado_store
+        return store.move_sources_top(list(source_ids))
+
+    def move_legado_sources_bottom(self, source_ids: Iterable[str]) -> int:
+        store = self._require_channel_manager().legado_store
+        return store.move_sources_bottom(list(source_ids))
+
+    def set_legado_sources_group(self, source_ids: Iterable[str], group: str) -> int:
+        store = self._require_channel_manager().legado_store
+        return store.set_group(list(source_ids), group)
+
+    def export_legado_sources_json(self, source_ids: Iterable[str]) -> str:
+        store = self._require_channel_manager().legado_store
+        return store.export_sources_json(list(source_ids))
+
+    def batch_test_legado_sources(
+        self,
+        source_ids: Iterable[str],
+        *,
+        keyword: str = "",
+        max_workers: int = 8,
+        progress_cb: Callable[[dict[str, Any]], None] | None = None,
+        cancel_event: Any = None,
+    ) -> dict[str, Any]:
+        manager = self._require_channel_manager()
+        adapter = manager.get_adapter("legado")
+        tester = getattr(adapter, "batch_test_sources", None)
+        if not callable(tester):
+            raise ChannelError("Legado 渠道当前不可用", "channel_error", "legado")
+        return tester(
+            list(source_ids),
+            keyword=keyword,
+            max_workers=max_workers,
+            progress_cb=progress_cb,
+            cancel_event=cancel_event,
+        )
 
     def test_legado_source(self, source_id: str, keyword: str = "测试") -> dict[str, Any]:
         manager = self._require_channel_manager()

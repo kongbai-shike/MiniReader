@@ -14,12 +14,14 @@ import json
 import os
 import re
 import shutil
+import sys
 import tempfile
 import threading
 import time
 import unittest
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from unittest import mock
 from urllib.parse import parse_qs, urlsplit
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
@@ -482,7 +484,11 @@ class LegadoUIWidgetTests(unittest.TestCase):
         return matches[0]
 
     # ------------------------------------------- large import / paging / filters
-    def test_large_import_pagination_filters_batch_actions_js_reject_delete_clear_and_theme(self) -> None:
+    @mock.patch(
+        "minireader.plugins.builtin.online_books.legado_store.js_engine_available",
+        return_value=False,
+    )
+    def test_large_import_pagination_filters_batch_actions_js_reject_delete_clear_and_theme(self, _engine) -> None:
         window, manager, plugin = self._create_host()
         window.apply_theme("dark", persist=False)
         dialog = self._open_dialog(window)
@@ -494,6 +500,13 @@ class LegadoUIWidgetTests(unittest.TestCase):
 
         changed: list[int] = []
         widget.sourcesChanged.connect(lambda: changed.append(1))
+
+        # The plugin manager imports its own private copy of the online_books
+        # package, so patch the runtime flag on that loaded copy as well.
+        store_module = sys.modules[type(plugin.channel_manager.legado_store).__module__]
+        engine_patch = mock.patch.object(store_module, "js_engine_available", return_value=False)
+        engine_patch.start()
+        self.addCleanup(engine_patch.stop)
 
         real = _source(self.server.base_url)
         js = _js_source(f"{self.server.base_url}?js")
@@ -511,7 +524,8 @@ class LegadoUIWidgetTests(unittest.TestCase):
         self.assertIn("含 JS 1", widget.status_label.text())
         self.assertTrue(widget.stats_label.text().count("总书源：307") == 1)
         self.assertIn("纯规则可用：306", widget.stats_label.text())
-        self.assertIn("含 JS（暂不支持）：1", widget.stats_label.text())
+        self.assertIn("含 JS：1", widget.stats_label.text())
+        self.assertIn("可运行：306", widget.stats_label.text())
         # Only the current page exists as real QListWidgetItem objects.
         self.assertEqual(widget.source_list.count(), PAGE_SIZE)
         self.assertLessEqual(widget.source_list.count(), 200)
@@ -876,6 +890,11 @@ class LegadoUIWidgetTests(unittest.TestCase):
         # Late worker completions must not reopen or mutate the closed dialogs.
         self.assertFalse(dialog2.isVisible())
         self.assertIsNone(plugin._dialog)
+
+
+# Task 10 offscreen UI tests: multi-select, bulk actions, concurrent validation
+# progress, cancellation and shutdown thread safety.
+from tests.legado_task10_cases import LegadoBulkWidgetTests  # noqa: F401, E402
 
 
 if __name__ == "__main__":

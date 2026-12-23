@@ -7,6 +7,7 @@ import json
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 from bs4 import BeautifulSoup
 
@@ -215,7 +216,7 @@ class LegadoRuleEngineTests(unittest.TestCase):
         source = make_source()
         self.assertFalse(source_uses_js(source))
         js_source = copy.deepcopy(source)
-        js_source["ruleSearch"]["name"] = "@js: result"
+        js_source["ruleSearch"]["name"] = "tag.a@text@js:return result + '·JS'"
         self.assertTrue(source_uses_js(js_source))
 
         http = FakeHttp(flow_routes())
@@ -245,9 +246,8 @@ class LegadoRuleEngineTests(unittest.TestCase):
         content = legado_content(source, chapters[0].chapter_id, http)
         self.assertEqual(content, "第一页正文。保留内容。\n第二页正文。")
 
-        with self.assertRaises(ChannelError) as cm:
-            legado_search(js_source, "stars", http)
-        self.assertEqual(cm.exception.code, "unsupported_js")
+        js_found = legado_search(js_source, "stars", http)
+        self.assertEqual([meta.title for meta, _url in js_found], ["三体·JS", "球状闪电·JS"])
 
     def test_toc_reverse_and_max_pages(self) -> None:
         source = make_source()
@@ -277,7 +277,11 @@ class LegadoSourceStoreTests(unittest.TestCase):
         }
         return json.dumps([pure, js, {"bookSourceName": "无地址"}, "ignored"], ensure_ascii=False)
 
-    def test_import_dedupe_state_and_persistence(self) -> None:
+    @mock.patch(
+        "minireader.plugins.builtin.online_books.legado_store.js_engine_available",
+        return_value=False,
+    )
+    def test_import_dedupe_state_and_persistence(self, _engine) -> None:
         summary = self.store.import_from_text(self.text())
         self.assertEqual(summary["added"], 2)
         self.assertEqual(summary["updated"], 0)
@@ -343,7 +347,11 @@ class LegadoSourceStoreTests(unittest.TestCase):
         self.assertEqual(js.last_error, "")
         self.assertTrue(js.enabled)
 
-    def test_query_groups_limits_remove_clear_and_file_import(self) -> None:
+    @mock.patch(
+        "minireader.plugins.builtin.online_books.legado_store.js_engine_available",
+        return_value=False,
+    )
+    def test_query_groups_limits_remove_clear_and_file_import(self, _engine) -> None:
         self.store.import_from_text(self.text(), default_enabled=True)
         records = self.store.query_sources()
         self.assertEqual(len(records), 2)
@@ -491,7 +499,11 @@ class LegadoChannelManagerTests(unittest.TestCase):
             self.mgr.get_book_detail("legado", "malformed")
         self.assertEqual(cm.exception.code, "invalid_argument")
 
-    def test_only_pure_sources_are_queried(self) -> None:
+    @mock.patch(
+        "minireader.plugins.builtin.online_books.legado_store.js_engine_available",
+        return_value=False,
+    )
+    def test_only_pure_sources_are_queried(self, _engine) -> None:
         source = make_source()
         source["ruleSearch"]["bookList"] = "@js: return []"
         self.mgr.legado_store.import_from_text(json.dumps(source), default_enabled=True)
@@ -540,6 +552,15 @@ class LegadoPluginProxyTests(unittest.TestCase):
             self.assertEqual(plugin.list_legado_sources(), [])
         finally:
             plugin.on_unload()
+
+
+# Task 10: pure-Python batch management and concurrent validation tests.
+# Imported after local fixtures are defined because the shared cases build
+# sources through ``make_source``; unittest discovers the imported classes.
+from tests.legado_task10_cases import (  # noqa: F401, E402
+    LegadoBatchValidationTests,
+    LegadoBulkStoreTests,
+)
 
 
 if __name__ == "__main__":

@@ -4,10 +4,11 @@ from __future__ import annotations
 
 import logging
 import time
-from concurrent.futures import ThreadPoolExecutor, as_completed
+from collections.abc import Mapping
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, as_completed, wait
 from dataclasses import replace
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 from .base import (
     ChannelAdapter,
@@ -38,7 +39,7 @@ def build_legado_manifest() -> ChannelManifest:
         name="Legado 自定义书源",
         version="1.0.0",
         provider="Legado 兼容书源",
-        description="导入本地或订阅 Legado 书源，纯规则书源支持搜索、详情、目录与正文。",
+        description="导入本地或订阅 Legado 书源；纯规则与可运行 JS 规则书源支持搜索、详情、目录与正文。",
         capabilities=ChannelCapabilities(
             search=True,
             search_by_author=True,
@@ -50,13 +51,13 @@ def build_legado_manifest() -> ChannelManifest:
             requires_auth=False,
         ),
         config_schema={},
-        compliance_note="含 JS 脚本的书源不会执行；仅支持纯规则与 HTTP/HTTPS 请求。",
+        compliance_note="仅支持 HTTP/HTTPS 请求；含 JS 的书源在本机沙箱中运行，缺少 JS 运行时的环境仅执行纯规则书源。",
         available=True,
     )
 
 
 class LegadoChannelAdapter(ChannelAdapter):
-    """Bridge enabled pure-rule Legado sources into the channel pipeline."""
+    """Bridge enabled runnable Legado sources into the channel pipeline."""
 
     def __init__(
         self,
@@ -85,14 +86,15 @@ class LegadoChannelAdapter(ChannelAdapter):
         )[: self.max_sources]
 
     def _search_one(
-        self, record: LegadoSourceRecord, query: str, *, page: int
+        self, record: LegadoSourceRecord, query: str, *, page: int, persist: bool = True
     ) -> list[OnlineBookMeta]:
         results = legado_search(record.raw, query, self.http_client, page=page)
         metas: list[OnlineBookMeta] = []
         for meta, book_url in results:
             remote_id = f"{record.source_id}|{book_url}"
             metas.append(replace(meta, channel_id=LEGADO_CHANNEL_ID, remote_id=remote_id))
-        self.store.mark_checked(record.source_id, error="")
+        if persist:
+            self.store.mark_checked(record.source_id, error="")
         return metas
 
     # -------------------------------------------------------- base hooks
@@ -204,6 +206,11 @@ class LegadoChannelAdapter(ChannelAdapter):
     # ------------------------------------------------------------- testing
     def test_source(self, source_id: str, keyword: str = "测试") -> dict[str, Any]:
         """Run search -> detail/toc -> first chapter and return a status dict."""
+        return self._test_source_impl(source_id, keyword, persist=True)
+
+    def _test_source_impl(
+        self, source_id: str, keyword: str = "测试", *, persist: bool = True
+    ) -> dict[str, Any]:
         started = time.perf_counter()
         sid = str(source_id or "")
         result: dict[str, Any] = {
@@ -230,7 +237,7 @@ class LegadoChannelAdapter(ChannelAdapter):
             result["status"] = "unsupported"
             return result
         try:
-            metas = self._search_one(record, keyword, page=1)
+            metas = self._search_one(record, keyword, page=1, persist=persist)
             result["searched"] = len(metas)
             if not metas:
                 raise ChannelError("搜索无结果", "no_result", LEGADO_CHANNEL_ID)
@@ -260,15 +267,204 @@ class LegadoChannelAdapter(ChannelAdapter):
                 message="连接正常",
                 error="",
             )
-            self.store.mark_checked(sid, error="")
+            if persist:
+                self.store.mark_checked(sid, error="")
         except Exception as exc:  # noqa: BLE001 - diagnostics must never crash caller
             message = _error_text(exc)
             result.update(ok=False, status="error", error=message, message=message)
-            self.store.mark_checked(sid, error=message)
+            if persist:
+                self.store.mark_checked(sid, error=message)
         elapsed = int((time.perf_counter() - started) * 1000)
         result["elapsed_ms"] = elapsed
         result["latency_ms"] = elapsed
         return result
+
+    def batch_test_sources(
+        self,
+        source_ids: Any,
+        *,
+        keyword: str = "",
+        max_workers: int = 8,
+        progress_cb: Callable[[dict[str, Any]], None] | None = None,
+        cancel_event: Any = None,
+    ) -> dict[str, Any]:
+        """Concurrently test selected sources; persist all results in one write."""
+        requested_ids: list[str] = []
+        seen: set[str] = set()
+        for raw_id in source_ids:
+            sid = str(raw_id)
+            if sid and sid not in seen:
+                seen.add(sid)
+                requested_ids.append(sid)
+        total = len(requested_ids)
+
+        def cancelled() -> bool:
+            if cancel_event is None:
+                return False
+            checker = getattr(cancel_event, "is_set", None)
+            if callable(checker):
+                return bool(checker())
+            checker = getattr(cancel_event, "isSet", None)
+            if callable(checker):
+                return bool(checker())
+            return bool(cancel_event)
+
+        summary: dict[str, Any] = {
+            "total": total,
+            "completed": 0,
+            "passed": 0,
+            "failed": 0,
+            "unsupported": 0,
+            "cancelled": False,
+            "passed_ids": [],
+            "failed_ids": [],
+            "unsupported_ids": [],
+            "results": [],
+        }
+        if total == 0:
+            return summary
+
+        try:
+            workers = max(1, int(max_workers or 1))
+        except (TypeError, ValueError):
+            workers = 1
+        workers = min(workers, total)
+        results_by_index: dict[int, dict[str, Any]] = {}
+        updates: dict[str, str] = {}
+        next_index = 0
+        completed = passed = failed = unsupported = 0
+        submitted = 0
+
+        def run_one(index: int, sid: str) -> tuple[int, str, dict[str, Any]]:
+            record = self.store.get_source(sid)
+            effective = str(keyword or "").strip()
+            if not effective and record is not None:
+                raw = record.raw if isinstance(record.raw, Mapping) else {}
+                effective = str(raw.get("checkKeyWord") or "").strip() or "测试"
+            if not effective:
+                effective = "测试"
+            return index, sid, self._test_source_impl(sid, effective, persist=False)
+
+        if cancelled():
+            summary["cancelled"] = True
+            return summary
+
+        with ThreadPoolExecutor(
+            max_workers=workers, thread_name_prefix="legado-batch-test"
+        ) as pool:
+            pending: dict[Any, tuple[int, str]] = {}
+
+            def fill_pool() -> None:
+                nonlocal next_index, submitted
+                while (
+                    next_index < total
+                    and len(pending) < workers
+                    and not cancelled()
+                ):
+                    index = next_index
+                    sid = requested_ids[index]
+                    next_index += 1
+                    future = pool.submit(run_one, index, sid)
+                    pending[future] = (index, sid)
+                    submitted += 1
+
+            fill_pool()
+            while pending:
+                done, _still_pending = wait(
+                    tuple(pending.keys()), return_when=FIRST_COMPLETED
+                )
+                for future in done:
+                    index, sid = pending.pop(future)
+                    try:
+                        _index, _sid, result = future.result()
+                    except Exception as exc:  # noqa: BLE001 - isolate each source
+                        message = _error_text(exc)
+                        record = self.store.get_source(sid)
+                        result = {
+                            "ok": False,
+                            "source_id": sid,
+                            "name": record.name if record is not None else "",
+                            "status": "error",
+                            "elapsed_ms": 0,
+                            "latency_ms": 0,
+                            "error": message,
+                            "message": message,
+                        }
+                    if not isinstance(result, Mapping):
+                        result = {
+                            "ok": False,
+                            "source_id": sid,
+                            "name": "",
+                            "status": "error",
+                            "elapsed_ms": 0,
+                            "error": "测试结果格式无效",
+                            "message": "测试结果格式无效",
+                        }
+                    normalized = dict(result)
+                    normalized["source_id"] = sid
+                    status = str(normalized.get("status") or "").lower()
+                    ok = bool(normalized.get("ok", False))
+                    if status == "unsupported":
+                        unsupported += 1
+                        category = "unsupported"
+                    elif ok:
+                        passed += 1
+                        category = "ok"
+                        updates[sid] = ""
+                    else:
+                        failed += 1
+                        category = "error"
+                        message = str(
+                            normalized.get("error")
+                            or normalized.get("message")
+                            or "测试失败"
+                        ).strip()
+                        updates[sid] = message
+                        normalized["error"] = message
+                    normalized["ok"] = category == "ok"
+                    normalized["status"] = (
+                        "ok" if category == "ok" else "unsupported" if category == "unsupported" else "error"
+                    )
+                    completed += 1
+                    results_by_index[index] = normalized
+                    if progress_cb is not None:
+                        payload = {
+                            "completed": completed,
+                            "total": total,
+                            "passed": passed,
+                            "failed": failed,
+                            "unsupported": unsupported,
+                            "source_id": sid,
+                            "name": str(normalized.get("name") or ""),
+                            "ok": category == "ok",
+                            "status": normalized["status"],
+                            "error": str(normalized.get("error") or ""),
+                            "elapsed_ms": int(normalized.get("elapsed_ms", 0) or 0),
+                        }
+                        try:
+                            progress_cb(payload)
+                        except Exception:  # noqa: BLE001 - listener bugs must not stop tests
+                            logger.exception("legado batch progress callback failed")
+                fill_pool()
+
+        try:
+            self.store.mark_checked_batch(updates)
+        except Exception:  # noqa: BLE001 - results still describe diagnostics
+            logger.exception("cannot persist batch check results")
+
+        ordered_results = [results_by_index[i] for i in sorted(results_by_index)]
+        summary["results"] = ordered_results
+        summary["completed"] = completed
+        summary["passed"] = passed
+        summary["failed"] = failed
+        summary["unsupported"] = unsupported
+        summary["passed_ids"] = [r["source_id"] for r in ordered_results if r["status"] == "ok"]
+        summary["failed_ids"] = [r["source_id"] for r in ordered_results if r["status"] == "error"]
+        summary["unsupported_ids"] = [
+            r["source_id"] for r in ordered_results if r["status"] == "unsupported"
+        ]
+        summary["cancelled"] = cancelled()
+        return summary
 
     def _resolve_remote_for_test(
         self, record: LegadoSourceRecord, encoded: str

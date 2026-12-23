@@ -1,0 +1,629 @@
+# -*- coding: utf-8 -*-
+"""Headless tests for the pure-Python MiniRacer (V8) Legado JS layer.
+
+No Qt, no real network and no desktop is required.  Native-V8 tests are
+skipped cleanly when ``py_mini_racer`` is unavailable; the no-runtime fallback
+and custom-factory tests always run.
+"""
+
+from __future__ import annotations
+
+import ast
+import copy
+import hashlib
+import json
+import tempfile
+import unittest
+from pathlib import Path
+from unittest import mock
+
+from bs4 import BeautifulSoup
+
+from minireader.plugins.builtin.online_books import legado_js
+from minireader.plugins.builtin.online_books.channels.base import ChannelError
+from minireader.plugins.builtin.online_books.legado_js import (
+    JS_RUNTIME_UNAVAILABLE_MESSAGE,
+    JSState,
+    eval_js,
+    js_engine_available,
+    js_engine_override,
+)
+from minireader.plugins.builtin.online_books.legado_rules import (
+    build_request,
+    extract_elements,
+    extract_text,
+    legado_book_info,
+    legado_content,
+    legado_search,
+    legado_toc,
+    source_uses_js,
+)
+from minireader.plugins.builtin.online_books.legado_store import (
+    JS_UNSUPPORTED_REASON,
+    LegadoSourceStore,
+)
+from tests.test_legado_sources import FakeHttp, flow_routes, make_source
+
+ROOT = Path(__file__).resolve().parents[1]
+JS_MODULE_PATH = ROOT / "minireader" / "plugins" / "builtin" / "online_books" / "legado_js.py"
+SPEC_PATH = ROOT / "MiniReader.spec"
+REAL_DATASET = Path(
+    r"C:\Users\pc\Downloads\（10月13日更新）800个超级精品源合集"
+    r"\（10月13日更新）800个超级精品源合集.json"
+)
+HAS_RUNTIME = js_engine_available()
+
+
+class JSFactoryAndStaticTests(unittest.TestCase):
+    """Always-run checks that do not need the native V8 runtime."""
+
+    def test_no_qt_import_and_no_process_or_dynamic_code_helpers(self) -> None:
+        source = JS_MODULE_PATH.read_text(encoding="utf-8")
+        tree = ast.parse(source)
+        forbidden_import_roots = {"PySide6", "PyQt5", "PyQt6", "minireader"}
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                for alias in node.names:
+                    self.assertNotIn(alias.name.split(".")[0], forbidden_import_roots)
+            elif isinstance(node, ast.ImportFrom) and node.module:
+                self.assertNotIn(node.module.split(".")[0], forbidden_import_roots)
+        # JS host bridge must not expose Python's process/filesystem helpers.
+        for name in ("subprocess", "os.system", "Popen"):
+            self.assertNotIn(name, source.split("globalThis", 1)[-1])
+
+    def test_optional_runtime_override_and_restore(self) -> None:
+        before = js_engine_available()
+        with js_engine_override(None):
+            self.assertFalse(js_engine_available())
+        self.assertEqual(js_engine_available(), before)
+
+    def test_missing_runtime_raises_channel_error_not_system_error(self) -> None:
+        with js_engine_override(None):
+            self.assertFalse(js_engine_available())
+            with self.assertRaises(ChannelError) as caught:
+                eval_js("return 'never'")
+        self.assertEqual(caught.exception.code, "unsupported_js")
+        self.assertEqual(caught.exception.message, JS_RUNTIME_UNAVAILABLE_MESSAGE)
+        self.assertIn("JS", caught.exception.message)
+
+    def test_custom_factory_is_used_and_closed(self) -> None:
+        class DummyEngine:
+            def __init__(self) -> None:
+                self.closed = False
+                self.eval_calls = 0
+
+            def eval(self, code: str, timeout_sec: float = 5.0) -> str:
+                self.eval_calls += 1
+                if self.eval_calls == 1:
+                    return json.dumps({"type": "value", "value": 42})
+                # The bridge also polls ``__minireader_rpc_pending`` after a
+                # normal evaluation; real V8 returns undefined there.
+                return None
+
+            def close(self) -> None:
+                self.closed = True
+
+        engines: list[DummyEngine] = []
+
+        def factory() -> DummyEngine:
+            engine = DummyEngine()
+            engines.append(engine)
+            return engine
+
+        with js_engine_override(factory):
+            self.assertTrue(js_engine_available())
+            self.assertEqual(eval_js("anything"), 42)
+        self.assertEqual(len(engines), 1)
+        self.assertTrue(engines[0].closed)
+
+    def test_js_module_never_imports_qt(self) -> None:
+        for path in (JS_MODULE_PATH,):
+            text = path.read_text(encoding="utf-8")
+            self.assertNotRegex(text, r"(?m)^\s*(from|import)\s+(PySide6|PyQt5|PyQt6|minireader\.qt)\b")
+
+    def test_spec_collects_native_runtime_files_when_available(self) -> None:
+        if not SPEC_PATH.is_file():
+            self.skipTest("MiniReader.spec not present")
+        spec = SPEC_PATH.read_text(encoding="utf-8")
+        self.assertIn("py_mini_racer", spec)
+        self.assertIn("collect_dynamic_libs", spec)
+        self.assertIn("collect_data_files", spec)
+
+
+@unittest.skipUnless(HAS_RUNTIME, "py_mini_racer / V8 is not installed in this environment")
+class NativeJSRuntimeTests(unittest.TestCase):
+    """Real MiniRacer execution: values, variables, isolation and failures."""
+
+    def test_values_and_legado_variables(self) -> None:
+        self.assertEqual(eval_js("1 + 2"), 3)
+        self.assertEqual(eval_js("'星' + '辰'"), "星辰")
+        self.assertTrue(eval_js("true && 3 > 2"))
+        self.assertIsNone(eval_js("undefined"))
+        self.assertEqual(eval_js("JSON.stringify({a:1,b:['x',null]})"), '{"a":1,"b":["x",null]}')
+        self.assertEqual(eval_js("[1, 2, 3].map(function(x){return x * 2})"), [2, 4, 6])
+
+    def test_result_and_named_variables_are_injected(self) -> None:
+        script = (
+            "result + '|' + baseUrl + '|' + key + '|' + page + '|' + "
+            "src + '|' + extra"
+        )
+        out = eval_js(
+            script,
+            result="R",
+            base_url="https://legado.test/book/1",
+            key="三 体",
+            page=3,
+            src="正文",
+            variables={"extra": "E"},
+        )
+        self.assertEqual(out, "R|https://legado.test/book/1|三 体|3|正文|E")
+
+    def test_unprefixed_helper_names_are_aliases(self) -> None:
+        self.assertEqual(eval_js("md5Encode('hello')"), hashlib.md5(b"hello").hexdigest())
+        self.assertEqual(eval_js("base64Decode('aGVsbG8=')"), "hello")
+        self.assertEqual(eval_js("getString('$.s', '{\"s\":\"星\"}')"), "星")
+
+    def test_sandbox_has_no_process_require_or_java_reflection(self) -> None:
+        checks = {
+            "process": "typeof process",
+            "require": "typeof require",
+            "java.lang": "typeof java.lang",
+            "java.process": "typeof java.process",
+            "module": "typeof module",
+            "globalThis.process": "typeof globalThis.process",
+        }
+        for label, script in checks.items():
+            with self.subTest(label=label):
+                self.assertEqual(eval_js(script), "undefined")
+        # Our controlled helper set exists, and cannot reach Python modules.
+        self.assertEqual(eval_js("typeof java.ajax"), "function")
+        self.assertEqual(eval_js("typeof source.getVariable"), "function")
+        self.assertEqual(
+            eval_js("globalThis.constructor.constructor('return typeof process')()"),
+            "undefined",
+        )
+
+    def test_file_ftp_and_scheme_less_http_requests_are_rejected(self) -> None:
+        http = FakeHttp()
+        with self.assertRaises(ChannelError) as caught:
+            eval_js("java.ajax('file:///C:/Windows/win.ini')", http_client=http)
+        self.assertEqual(caught.exception.code, "invalid_url")
+        with self.assertRaises(ChannelError) as caught:
+            eval_js("java.ajax('ftp://legado.test/book')", http_client=http)
+        self.assertEqual(caught.exception.code, "invalid_url")
+        with self.assertRaises(ChannelError) as caught:
+            eval_js(
+                "java.ajax('javascript:alert(1)')",
+                base_url="https://legado.test/",
+                http_client=http,
+            )
+        self.assertEqual(caught.exception.code, "invalid_url")
+        self.assertEqual(http.calls, [])
+
+    def test_infinite_loop_times_out_and_runtime_recovers(self) -> None:
+        with self.assertRaises(ChannelError) as caught:
+            eval_js("while (true) {}", timeout_sec=0.08)
+        self.assertEqual(caught.exception.code, "js_error")
+        self.assertIn("超时", caught.exception.message)
+        self.assertEqual(eval_js("20 + 22"), 42)
+
+    def test_runtime_error_is_wrapped_without_leaking_raw_exception(self) -> None:
+        with self.assertRaises(ChannelError) as caught:
+            eval_js("throw new Error('boom-runtime-message')")
+        self.assertEqual(caught.exception.code, "js_error")
+        self.assertIn("JS 执行失败", caught.exception.message)
+        self.assertIn("boom-runtime-message", caught.exception.message)
+
+    def test_invalid_timeout_argument_is_controlled_error(self) -> None:
+        for value in (0, -1, float("inf"), float("nan")):
+            with self.subTest(value=value):
+                with self.assertRaises(ChannelError) as caught:
+                    eval_js("1", timeout_sec=value)
+                self.assertEqual(caught.exception.code, "js_error")
+
+
+@unittest.skipUnless(HAS_RUNTIME, "py_mini_racer / V8 is not installed in this environment")
+class LegadoJSHelperTests(unittest.TestCase):
+    """Legado-compatible state, HTTP, crypto and selection helpers."""
+
+    def setUp(self) -> None:
+        self.state = JSState()
+        self.source = {
+            "bookSourceUrl": "https://legado.test",
+            "variable": json.dumps({"token": "abc", "count": 2}),
+        }
+        self.http = FakeHttp(
+            {
+                "https://legado.test/api/text": "hello api",
+                "https://legado.test/api/post": "POSTED",
+                "https://legado.test/search": "SEARCHED",
+            }
+        )
+
+    def run_js(self, script: str, **kwargs):
+        kwargs.setdefault("state", self.state)
+        kwargs.setdefault("source", self.source)
+        kwargs.setdefault("http_client", self.http)
+        kwargs.setdefault("base_url", "https://legado.test/")
+        return eval_js(script, **kwargs)
+
+    def test_source_variables_and_key(self) -> None:
+        self.assertEqual(self.run_js("source.getKey()"), "https://legado.test")
+        self.assertEqual(self.run_js("source.getVariable()"), {"token": "abc", "count": 2})
+        self.assertEqual(self.run_js("source.getVariable().token"), "abc")
+        self.assertEqual(
+            self.run_js("source.putVariable('token', 'xyz'); source.getVariable().token"),
+            "xyz",
+        )
+        self.assertEqual(self.state.source_variables["token"], "xyz")
+        self.assertEqual(
+            self.run_js("source.putVariable({added: true}); source.getVariable().added"),
+            True,
+        )
+
+    def test_java_put_and_get_persist_across_evaluations(self) -> None:
+        self.run_js("java.put('k', 'v'); java.put('n', 3);")
+        self.assertEqual(self.state.java_values["k"], "v")
+        self.assertEqual(self.run_js("java.get('k')"), "v")
+        self.assertEqual(self.run_js("java.get('n') + 1"), 4)
+        self.assertIsNone(self.run_js("java.get('missing-key')"))
+
+    def test_cookie_round_trip_and_remove(self) -> None:
+        self.run_js("cookie.setCookie('https://legado.test', 'a=b; c=d')")
+        self.assertEqual(self.state.cookies["https://legado.test"], "a=b; c=d")
+        self.assertEqual(self.run_js("cookie.getCookie('https://legado.test')"), "a=b; c=d")
+        self.assertEqual(self.run_js("cookie.getCookie('https://legado.test', 'a')"), "b")
+        self.assertEqual(self.run_js("cookie.getCookie('https://legado.test', 'c')"), "d")
+        self.run_js("cookie.removeCookie('https://legado.test')")
+        self.assertNotIn("https://legado.test", self.state.cookies)
+        self.assertEqual(self.run_js("cookie.getCookie('https://legado.test')"), "")
+
+    def test_cache_round_trip(self) -> None:
+        self.run_js("cache.put('key', 'value', 60)")
+        self.assertEqual(self.state.cache["key"], "value")
+        self.assertEqual(self.run_js("cache.get('key')"), "value")
+        self.assertIsNone(self.run_js("cache.get('missing-key')"))
+
+    def test_java_log_and_toast_collect_messages(self) -> None:
+        self.run_js("java.log('first'); java.log('second'); java.toast('提示')")
+        self.assertEqual(self.state.logs, ["first", "second", "提示"])
+
+    def test_http_ajax_connect_get_and_post(self) -> None:
+        self.assertEqual(self.run_js("java.ajax('https://legado.test/api/text')"), "hello api")
+        self.assertEqual(self.run_js("java.connect('https://legado.test/api/text')"), "hello api")
+        self.assertEqual(
+            self.run_js("java.get('https://legado.test/api/text', {'X-Get': 'yes'})"),
+            "hello api",
+        )
+        self.assertEqual(
+            self.run_js("java.post('https://legado.test/api/post', 'a=1&b=2', {'X-Post': 'yes'})"),
+            "POSTED",
+        )
+        self.assertEqual(
+            self.run_js("java.ajax('/search')"),
+            "SEARCHED",
+        )
+        calls = self.http.calls
+        self.assertEqual(len(calls), 5)
+        self.assertEqual(calls[0]["method"], "GET")
+        self.assertEqual(calls[0]["url"], "https://legado.test/api/text")
+        self.assertEqual(calls[1]["method"], "GET")
+        self.assertEqual(calls[2]["method"], "GET")
+        self.assertEqual(calls[2]["headers"], {"X-Get": "yes"})
+        self.assertEqual(calls[3]["method"], "POST")
+        self.assertEqual(calls[3]["url"], "https://legado.test/api/post")
+        self.assertEqual(calls[3]["body"], "a=1&b=2")
+        self.assertEqual(calls[3]["headers"], {"X-Post": "yes"})
+        self.assertEqual(calls[4]["url"], "https://legado.test/search")
+
+    def test_md5_base64_hex_and_time_helpers(self) -> None:
+        hello_md5 = hashlib.md5(b"hello").hexdigest()
+        self.assertEqual(self.run_js("java.md5Encode('hello')"), hello_md5)
+        self.assertEqual(self.run_js("java.md5Encode16('hello')"), hello_md5[8:24])
+        self.assertEqual(self.run_js("java.base64Encode('三体')"), "5LiJ5L2T")
+        self.assertEqual(self.run_js("java.base64Decode('5LiJ5L2T')"), "三体")
+        self.assertEqual(self.run_js("java.hexDecodeToString('e4b889e4bd93')"), "三体")
+        self.assertEqual(self.run_js("java.encodeURI('a b')"), "a%20b")
+        formatted = self.run_js("java.timeFormat(1700000000000)")
+        self.assertRegex(formatted, r"^\d{4}/\d{2}/\d{2} \d{2}:\d{2}:\d{2}$")
+
+    def test_cryptojs_hashes_and_encodings(self) -> None:
+        self.assertEqual(
+            self.run_js("CryptoJS.MD5('hello').toString()"),
+            hashlib.md5(b"hello").hexdigest(),
+        )
+        self.assertEqual(
+            self.run_js("CryptoJS.SHA256('hello').toString()"),
+            hashlib.sha256(b"hello").hexdigest(),
+        )
+        self.assertEqual(
+            self.run_js("CryptoJS.enc.Base64.stringify(CryptoJS.enc.Utf8.parse('hello'))"),
+            "aGVsbG8=",
+        )
+        self.assertEqual(
+            self.run_js("CryptoJS.enc.Utf8.stringify(CryptoJS.enc.Base64.parse('aGVsbG8='))"),
+            "hello",
+        )
+
+    def test_java_get_string_and_get_string_list_with_content(self) -> None:
+        self.assertEqual(
+            self.run_js("java.getString('tag.p@text', '<html><p>本地内容</p></html>')"),
+            "本地内容",
+        )
+        self.assertEqual(
+            self.run_js("java.getString('$.s', '{\"s\":\"星\"}')"),
+            "星",
+        )
+        self.assertEqual(
+            self.run_js("java.getStringList('tag.li@text', '<ul><li>A</li><li>B</li></ul>')"),
+            ["A", "B"],
+        )
+
+    def test_java_get_elements_reads_global_result(self) -> None:
+        html = '<html><a href="/1">A</a><a href="/2">B</a></html>'
+        out = self.run_js("java.getElements('tag.a')", result=html)
+        self.assertEqual(out, ['<a href="/1">A</a>', '<a href="/2">B</a>'])
+        self.assertEqual(self.run_js("java.getElements('tag.a').length", result=html), 2)
+
+
+@unittest.skipUnless(HAS_RUNTIME, "py_mini_racer / V8 is not installed in this environment")
+class LegadoJSRuleChainTests(unittest.TestCase):
+    """JS chains in every reading stage, both marker syntaxes and cleanup."""
+
+    def test_js_markers_inline_and_cleanup_chains(self) -> None:
+        soup = BeautifulSoup('<a href="/book/1">三体</a>', "html.parser")
+        self.assertEqual(extract_text(soup, "tag.a@text@js:return result + '[JS]'##\\[JS\\]##"), "三体")
+        self.assertEqual(extract_text(soup, "tag.a@text<js>return result + '·标签';</js>##·标签##"), "三体")
+        self.assertEqual(extract_text(soup, "tag.a@text@{{ result + '·模板' }}##·模板##"), "三体")
+        self.assertEqual(extract_text(soup, "tag.a@text@{{ result.toUpperCase() + '！' }}"), "三体！")
+        self.assertEqual(extract_text(soup, "tag.a@text##三体##星辰"), "星辰")
+
+    def test_js_search_url_template_and_options(self) -> None:
+        base = "https://legado.test"
+        tag_url = (
+            "https://legado.test/s?q={{key}}&page={{page-1}}"
+            "&token=<js>return 'abc';</js>"
+        )
+        spec = build_request(tag_url, base, key="stars", page=3, source=make_source())
+        self.assertEqual(spec.url, "https://legado.test/s?q=stars&page=2&token=abc")
+        self.assertEqual(spec.method, "GET")
+        inline_url = "https://legado.test/s?q={{key}}&page={{page}}&token={{ 'abc' + '-inline' }}"
+        spec2 = build_request(inline_url, base, key="stars", page=1, source=make_source())
+        self.assertEqual(spec2.url, "https://legado.test/s?q=stars&page=1&token=abc-inline")
+
+    def test_source_detection_only_counts_core_explicit_runtime_fields(self) -> None:
+        source = make_source()
+        self.assertFalse(source_uses_js(source))
+        source["exploreUrl"] = "@js:return []"
+        self.assertFalse(source_uses_js(source))
+        source["ruleContent"]["content"] = "class.content@text@js:return result"
+        self.assertTrue(source_uses_js(source))
+
+    def test_full_reading_flow_with_js_at_every_stage(self) -> None:
+        source = copy.deepcopy(make_source())
+        source["ruleSearch"].update(
+            {
+                "name": "tag.a@text@js:return result + '·搜索'",
+                "author": "class.author@text<js>return result.trim() + '·作者';</js>",
+                "kind": "class.kind@text@{{ result + '·模板' }}",
+                "lastChapter": "class.last@text@js:return result + '·尾章'",
+                "coverUrl": "tag.img@src@js:return result",
+                "bookUrl": "tag.a@href@js:return result",
+            }
+        )
+        source["ruleBookInfo"].update(
+            {
+                "name": "class.title@text@js:return result + '（JS）'",
+                "author": "class.author@text@js:return result + '·详情'",
+                "status": "class.status@text<js>return result + '-已读';</js>",
+                "intro": "class.intro@text@{{ result + '·模板简介' }}",
+                "latestChapter": "class.latest@text@js:return result + '·最新'",
+                "totalChapters": "class.total@text@js:return result.replace(/[^0-9]/g, '')",
+                "coverUrl": "class.cover@src@js:return result",
+                "tocUrl": "class.toc@href@js:return result",
+            }
+        )
+        source["ruleToc"].update(
+            {
+                "chapterName": "tag.a@text@js:return result + '·目录'",
+                "chapterUrl": "tag.a@href@js:return result",
+                "isVip": "class.vip@text@js:return result === 'VIP'",
+                "nextTocUrl": "class.next@href@js:return result || ''",
+            }
+        )
+        source["ruleContent"].update(
+            {
+                "content": "class.content@text@js:return result + '（JS）'",
+                "nextContentUrl": "class.next@href@js:return result",
+            }
+        )
+        self.assertTrue(source_uses_js(source))
+
+        http = FakeHttp(flow_routes())
+        found = legado_search(source, "stars", http, page=1)
+        self.assertEqual([meta.title for meta, _url in found], ["三体·搜索", "球状闪电·搜索"])
+        meta, book_url = found[0]
+        self.assertEqual(book_url, "https://legado.test/book/1")
+        self.assertEqual(meta.author, "刘慈欣·作者")
+        self.assertEqual(meta.category, "科幻·模板")
+        self.assertEqual(meta.latest_chapter, "第一章 科学边界·尾章")
+        self.assertEqual(meta.cover_url, "https://legado.test/img/1.jpg")
+
+        detail, toc_url = legado_book_info(source, book_url, http)
+        self.assertEqual(detail.title, "三体（JS）")
+        self.assertEqual(detail.author, "刘慈欣·详情")
+        self.assertEqual(detail.status, "完结-已读")
+        self.assertEqual(detail.intro, "地球往事三部曲·模板简介")
+        self.assertEqual(detail.latest_chapter, "第三章 三体游戏·最新")
+        self.assertEqual(detail.total_chapters, 3)
+        self.assertEqual(detail.cover_url, "https://legado.test/img/1.jpg")
+        self.assertEqual(toc_url, "https://legado.test/toc/1")
+
+        chapters = legado_toc(source, toc_url, http)
+        self.assertEqual(
+            [chapter.title for chapter in chapters],
+            ["第一章·目录", "第二章·目录", "第三章·目录"],
+        )
+        self.assertEqual([chapter.index for chapter in chapters], [0, 1, 2])
+        self.assertEqual(chapters[0].chapter_id, "https://legado.test/chapter/1")
+        self.assertFalse(chapters[0].is_vip)
+        self.assertFalse(chapters[1].is_vip)
+        self.assertTrue(chapters[2].is_vip)
+
+        content = legado_content(source, chapters[0].chapter_id, http)
+        self.assertEqual(content, "第一页正文。保留内容。（JS）\n第二页正文。（JS）")
+
+    def test_js_source_fails_cleanly_when_runtime_is_missing(self) -> None:
+        source = copy.deepcopy(make_source())
+        source["ruleSearch"]["name"] = "tag.a@text@js:return result + '·JS'"
+        http = FakeHttp(flow_routes())
+        with js_engine_override(None):
+            with self.assertRaises(ChannelError) as caught:
+                legado_search(source, "stars", http)
+        self.assertEqual(caught.exception.code, "unsupported_js")
+        # Search has already fetched the list page before extracting its first
+        # JS field; the script failure is reported as a controlled ChannelError.
+        self.assertEqual(len(http.calls), 1)
+
+
+class LegadoSelectorAndRuntimeFallbackTests(unittest.TestCase):
+    """Colon multi-index rules and explicit runtime-present/absent store modes."""
+
+    def test_colon_multi_index_selectors(self) -> None:
+        soup = BeautifulSoup(
+            '<ul><li class="item">零</li><li class="item">一</li>'
+            '<li class="item">二</li><li class="item">三</li></ul>',
+            "html.parser",
+        )
+        self.assertEqual(
+            extract_elements(soup, "class.item.1:2:3@text"), ["一", "二", "三"]
+        )
+        self.assertEqual(extract_elements(soup, "class.item.0:2@text"), ["零", "二"])
+        self.assertEqual(extract_elements(soup, "class.item.-1:0@text"), ["三", "零"])
+        # A bang suffix keeps excluding individual indices, including three.
+        self.assertEqual(extract_elements(soup, "class.item!0:1:2@text"), ["三"])
+
+    def _js_source(self) -> str:
+        return json.dumps(
+            {
+                "bookSourceUrl": "https://js-runtime.example.test",
+                "bookSourceName": "JS 运行模式书源",
+                "searchUrl": "/s",
+                "ruleSearch": {"name": "@js: result"},
+            },
+            ensure_ascii=False,
+        )
+
+    def test_unavailable_runtime_marks_supports_false_and_rejects_enable(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            with mock.patch(
+                "minireader.plugins.builtin.online_books.legado_store.js_engine_available",
+                return_value=False,
+            ):
+                store = LegadoSourceStore(Path(tmp) / "legado")
+                try:
+                    summary = store.import_from_text(
+                        self._js_source(), default_enabled=True
+                    )
+                    record = store.query_sources(limit=None)[0]
+                    stats = store.stats()
+                    self.assertEqual(summary["js"], 1)
+                    self.assertEqual(summary["runnable"], 0)
+                    self.assertTrue(record.uses_js)
+                    self.assertFalse(record.supports_js)
+                    self.assertFalse(record.enabled)
+                    self.assertTrue(record.unsupported_reason)
+                    self.assertEqual(stats["unsupported"], 1)
+                    self.assertEqual(store.query_sources(pure_only=True, limit=None), [])
+                    self.assertFalse(store.set_enabled(record.source_id, True))
+                    self.assertEqual(store.query_sources(enabled_only=True), [])
+                finally:
+                    store.close()
+
+    @unittest.skipUnless(HAS_RUNTIME, "requires the optional mini-racer V8 runtime")
+    def test_available_runtime_allows_enabling_a_js_source(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            store = LegadoSourceStore(Path(tmp) / "legado")
+            try:
+                summary = store.import_from_text(self._js_source(), default_enabled=True)
+                record = store.query_sources(limit=None)[0]
+                self.assertEqual(summary["runnable"], 1)
+                self.assertTrue(record.uses_js)
+                self.assertTrue(record.supports_js)
+                self.assertTrue(record.enabled)
+                self.assertEqual(record.unsupported_reason, "")
+                self.assertTrue(store.set_enabled(record.source_id, False))
+                self.assertTrue(store.set_enabled(record.source_id, True))
+                self.assertEqual(store.query_sources(enabled_only=True)[0].source_id, record.source_id)
+                self.assertEqual(store.query_sources(pure_only=True, limit=None), [])
+            finally:
+                store.close()
+
+    def test_reload_clears_stale_js_unsupported_error_when_runtime_returns(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            with mock.patch(
+                "minireader.plugins.builtin.online_books.legado_store.js_engine_available",
+                return_value=False,
+            ):
+                store = LegadoSourceStore(Path(tmp) / "legado")
+                try:
+                    # Updating an existing JS source in a runtime-less process
+                    # records the unsupported marker as its last error.
+                    store.import_from_text(self._js_source(), default_enabled=True)
+                    store.import_from_text(self._js_source(), default_enabled=True)
+                    record = store.query_sources(limit=None)[0]
+                    self.assertEqual(record.last_error, JS_UNSUPPORTED_REASON)
+                finally:
+                    store.close()
+            with mock.patch(
+                "minireader.plugins.builtin.online_books.legado_store.js_engine_available",
+                return_value=True,
+            ):
+                reloaded = LegadoSourceStore(Path(tmp) / "legado")
+                try:
+                    record = reloaded.query_sources(limit=None)[0]
+                    self.assertTrue(record.uses_js)
+                    self.assertTrue(record.supports_js)
+                    self.assertEqual(record.last_error, "")
+                    self.assertEqual(reloaded.stats()["errors"], 0)
+                finally:
+                    reloaded.close()
+
+
+class RealLegadoDatasetTests(unittest.TestCase):
+    """Acceptance counts against the user-provided real 852-source dataset."""
+
+    @unittest.skipUnless(REAL_DATASET.is_file(), "real Legado dataset not installed")
+    def test_real_dataset_import_counts(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            store = LegadoSourceStore(Path(tmp) / "plugin_data")
+            try:
+                text = REAL_DATASET.read_text(encoding="utf-8-sig")
+                summary = store.import_from_text(text)
+                stats = store.stats()
+            finally:
+                store.close()
+        self.assertEqual(summary["imported"], 852)
+        self.assertEqual(summary["js"], 485)
+        self.assertEqual(summary["pure"], 367)
+        self.assertEqual(summary["runnable"], 852)
+        self.assertEqual(stats["total"], 852)
+        self.assertEqual(stats["js"], 485)
+        self.assertEqual(stats["pure"], 367)
+        self.assertEqual(stats["unsupported"], 0)
+        self.assertEqual(stats["errors"], 0)
+
+    def test_build_default_import_does_not_switch_enabled(self) -> None:
+        # Store-independent check mirroring the legacy import defaults.
+        with tempfile.TemporaryDirectory() as tmp:
+            store = LegadoSourceStore(Path(tmp) / "plugin_data")
+            try:
+                summary = store.import_from_text(json.dumps([make_source()]))
+                self.assertEqual(summary["imported"], 1)
+                self.assertEqual(store.stats()["enabled"], 0)
+            finally:
+                store.close()
+
+
+if __name__ == "__main__":
+    unittest.main()

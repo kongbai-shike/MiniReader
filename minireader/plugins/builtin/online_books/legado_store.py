@@ -1,9 +1,10 @@
 """Persistent store for imported Legado book sources (pure Python).
 
 The store deliberately keeps Legado sources in their own ``legado_sources.json``
-file.  It never touches the host's settings/library files.  Sources that contain
-JavaScript rules are retained for inspection/import round-trips, but are marked
-``supports_js=False`` and can never be enabled or executed.
+file.  It never touches the host's settings/library files.  Sources containing
+JavaScript rules stay inspectable and become runnable when the optional JS
+runtime is available; without that runtime they are marked ``supports_js=False``
+and can never be enabled or executed.
 """
 
 from __future__ import annotations
@@ -21,13 +22,14 @@ from pathlib import Path
 from typing import Any, Iterable, Mapping
 
 from .channels.base import ChannelError
+from .legado_js import JS_RUNTIME_UNAVAILABLE_MESSAGE, js_engine_available
 from .legado_rules import source_uses_js
 
 logger = logging.getLogger(__name__)
 
 STATE_FILENAME = "legado_sources.json"
 STATE_VERSION = 1
-JS_UNSUPPORTED_REASON = "含 JS 脚本（暂不支持）"
+JS_UNSUPPORTED_REASON = JS_RUNTIME_UNAVAILABLE_MESSAGE
 
 
 def normalize_source_url(value: Any) -> str:
@@ -50,6 +52,7 @@ class LegadoSourceRecord:
     url: str
     group: str = ""
     enabled: bool = False
+    uses_js: bool = False
     supports_js: bool = True
     unsupported_reason: str = ""
     last_error: str = ""
@@ -67,6 +70,7 @@ class LegadoSourceRecord:
             "url": self.url,
             "group": self.group,
             "enabled": self.enabled,
+            "uses_js": self.uses_js,
             "supports_js": self.supports_js,
             "unsupported_reason": self.unsupported_reason,
             "last_error": self.last_error,
@@ -112,22 +116,32 @@ class LegadoSourceStore:
                 # Never trust a persisted flag over the source itself: a tampered or
                 # stale state file must not turn a JavaScript rule into an executable one.
                 uses_js = source_uses_js(raw_dict)
-                supports = bool(item.get("supports_js", not uses_js)) and not uses_js
+                supports = (not uses_js) or js_engine_available()
                 try:
                     checked_at = float(item.get("last_checked_at") or 0.0)
                 except (TypeError, ValueError):
                     checked_at = 0.0
+                last_error = str(item.get("last_error") or "")
+                if supports and last_error in (
+                    JS_UNSUPPORTED_REASON,
+                    "含 JS 脚本（暂不支持）",
+                ):
+                    # A previous run may not have had the optional JS runtime.
+                    # The capability is derived again above, so do not keep its
+                    # stale "unsupported" marker as if it were a real error.
+                    last_error = ""
                 loaded[sid] = LegadoSourceRecord(
                     source_id=sid,
                     name=str(item.get("name") or raw_dict.get("bookSourceName") or url),
                     url=url,
                     group=str(item.get("group") or raw_dict.get("bookSourceGroup") or ""),
                     enabled=bool(item.get("enabled", False)) and supports,
+                    uses_js=uses_js,
                     supports_js=supports,
                     unsupported_reason=(
-                        "" if supports else str(item.get("unsupported_reason") or JS_UNSUPPORTED_REASON)
+                        "" if supports else JS_UNSUPPORTED_REASON
                     ),
-                    last_error=str(item.get("last_error") or ""),
+                    last_error=last_error,
                     last_checked_at=checked_at,
                     raw=raw_dict,
                 )
@@ -202,6 +216,7 @@ class LegadoSourceStore:
             raise ChannelError("Legado 书源列表字段必须是数组", "invalid_source")
         entries = [item for item in raw_items if isinstance(item, Mapping)]
         skipped = len(raw_items) - len(entries) if isinstance(raw_items, list) else 0
+        js_runtime_available = js_engine_available()
         added = updated = js_count = 0
         with self._lock:
             for entry in entries:
@@ -212,6 +227,7 @@ class LegadoSourceStore:
                     continue
                 sid = legado_source_id(url)
                 uses_js = source_uses_js(source)
+                supports = (not uses_js) or js_runtime_available
                 name = str(source.get("bookSourceName") or url).strip() or url
                 group = str(source.get("bookSourceGroup") or "").strip()
                 existed = self._records.get(sid)
@@ -225,9 +241,10 @@ class LegadoSourceStore:
                         name=name,
                         url=url,
                         group=group,
-                        enabled=wanted_enabled and not uses_js,
-                        supports_js=not uses_js,
-                        unsupported_reason=JS_UNSUPPORTED_REASON if uses_js else "",
+                        enabled=wanted_enabled and supports,
+                        uses_js=uses_js,
+                        supports_js=supports,
+                        unsupported_reason="" if supports else JS_UNSUPPORTED_REASON,
                         raw=source,
                     )
                     self._records[sid] = record
@@ -238,13 +255,17 @@ class LegadoSourceStore:
                     existed.url = url
                     existed.group = group
                     existed.raw = source
-                    existed.supports_js = not uses_js
-                    existed.unsupported_reason = JS_UNSUPPORTED_REASON if uses_js else ""
-                    if uses_js:
+                    existed.uses_js = uses_js
+                    existed.supports_js = supports
+                    existed.unsupported_reason = "" if supports else JS_UNSUPPORTED_REASON
+                    if not supports:
                         existed.enabled = False
                         existed.last_error = JS_UNSUPPORTED_REASON
                     else:
-                        if existed.last_error == JS_UNSUPPORTED_REASON:
+                        if existed.last_error in (
+                            JS_UNSUPPORTED_REASON,
+                            "含 JS 脚本（暂不支持）",
+                        ):
                             existed.last_error = ""
                         if not existed.enabled and wanted_enabled:
                             existed.enabled = True
@@ -260,7 +281,8 @@ class LegadoSourceStore:
             "invalid": skipped,
             "total": total,
             "js": js_count,
-            "js_sources": sum(1 for r in self._records.values() if not r.supports_js),
+            "js_sources": sum(1 for r in self._records.values() if r.uses_js),
+            "pure": sum(1 for r in self._records.values() if not r.uses_js),
             "runnable": sum(1 for r in self._records.values() if r.supports_js),
         }
 
@@ -311,6 +333,8 @@ class LegadoSourceStore:
         group: str = "",
         enabled_only: bool = False,
         runnable_only: bool = False,
+        pure_only: bool = False,
+        error_only: bool = False,
         offset: int = 0,
         limit: int | None = 200,
     ) -> list[LegadoSourceRecord]:
@@ -334,6 +358,10 @@ class LegadoSourceStore:
                     continue
                 if runnable_only and not record.supports_js:
                     continue
+                if pure_only and record.uses_js:
+                    continue
+                if error_only and not record.last_error:
+                    continue
                 if wanted_group and record.group != wanted_group:
                     continue
                 if needle:
@@ -355,7 +383,8 @@ class LegadoSourceStore:
                 "enabled": sum(1 for r in records if r.enabled),
                 "runnable": sum(1 for r in records if r.supports_js),
                 "runnable_enabled": sum(1 for r in records if r.supports_js and r.enabled),
-                "js": sum(1 for r in records if not r.supports_js),
+                "js": sum(1 for r in records if r.uses_js),
+                "pure": sum(1 for r in records if not r.uses_js),
                 "unsupported": sum(1 for r in records if not r.supports_js),
                 "errors": sum(1 for r in records if r.last_error),
             }
@@ -424,6 +453,84 @@ class LegadoSourceStore:
             record.last_checked_at = time.time() if checked_at is None else float(checked_at)
             self._persist()
             return True
+
+    def mark_checked_batch(
+        self, updates: Mapping[str, str], *, checked_at: float | None = None
+    ) -> int:
+        """Apply many check results with one atomic disk write."""
+        if not updates:
+            return 0
+        timestamp = time.time() if checked_at is None else float(checked_at)
+        changed = 0
+        with self._lock:
+            for source_id, error in updates.items():
+                record = self._records.get(str(source_id))
+                if record is None:
+                    continue
+                record.last_error = str(error or "")
+                record.last_checked_at = timestamp
+                changed += 1
+            if changed:
+                self._persist()
+        return changed
+
+    def move_sources_top(self, source_ids: Iterable[str]) -> int:
+        """Move selected sources to the front, preserving their current list order."""
+        with self._lock:
+            selected_ids = {str(source_id) for source_id in source_ids}
+            moved = [r for sid, r in self._records.items() if sid in selected_ids]
+            if not moved:
+                return 0
+            rest = [r for sid, r in self._records.items() if sid not in selected_ids]
+            self._records = {r.source_id: r for r in (*moved, *rest)}
+            self._persist()
+            return len(moved)
+
+    def move_sources_bottom(self, source_ids: Iterable[str]) -> int:
+        """Move selected sources to the end, preserving their current list order."""
+        with self._lock:
+            selected_ids = {str(source_id) for source_id in source_ids}
+            moved = [r for sid, r in self._records.items() if sid in selected_ids]
+            if not moved:
+                return 0
+            rest = [r for sid, r in self._records.items() if sid not in selected_ids]
+            self._records = {r.source_id: r for r in (*rest, *moved)}
+            self._persist()
+            return len(moved)
+
+    def set_group(self, source_ids: Iterable[str], group: str) -> int:
+        """Assign a group to selected sources and persist once."""
+        value = str(group or "").strip()
+        wanted = {str(source_id) for source_id in source_ids}
+        updated = 0
+        with self._lock:
+            for sid, record in self._records.items():
+                if sid not in wanted:
+                    continue
+                record.group = value
+                if isinstance(record.raw, dict):
+                    record.raw["bookSourceGroup"] = value
+                updated += 1
+            if updated:
+                self._persist()
+        return updated
+
+    def export_sources_json(self, source_ids: Iterable[str]) -> str:
+        """Serialize selected raw source objects in the requested order."""
+        ordered_ids: list[str] = []
+        seen: set[str] = set()
+        for source_id in source_ids:
+            sid = str(source_id)
+            if sid not in seen:
+                seen.add(sid)
+                ordered_ids.append(sid)
+        payload: list[dict[str, Any]] = []
+        with self._lock:
+            for sid in ordered_ids:
+                record = self._records.get(sid)
+                if record is not None:
+                    payload.append(record.raw)
+        return json.dumps(payload, ensure_ascii=False, indent=2)
 
     def close(self) -> None:
         """Compatibility no-op; all mutations are persisted immediately."""

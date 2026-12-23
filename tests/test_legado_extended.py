@@ -10,6 +10,7 @@ import unittest
 from contextlib import contextmanager
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from unittest import mock
 from urllib.parse import parse_qs, urlsplit
 
 from bs4 import BeautifulSoup
@@ -26,6 +27,7 @@ from minireader.plugins.builtin.online_books.legado_rules import (
     legado_search,
 )
 from minireader.plugins.builtin.online_books.legado_store import LegadoSourceStore
+from minireader.plugins.builtin.online_books.legado_js import js_engine_available
 from tests.test_legado_sources import (
     CONTENT_PAGE_1,
     CONTENT_PAGE_2,
@@ -335,31 +337,49 @@ class LegadoHttpAndFlowTests(unittest.TestCase):
             self.assertEqual(summary["js"], 24)
             self.assertEqual([r.name for r in filtered], ["批量书源1199"])
             self.assertLess(elapsed, 5.0, f"large source import/filter took {elapsed:.2f}s")
-            self.assertEqual(len(store.query_sources(runnable_only=True, limit=None)), 1176)
+            # The optional V8 runtime makes JS rules runnable when installed;
+            # pure_only must keep the original 1176 count in either mode.
+            expected_runnable = 1200 if js_engine_available() else 1176
+            self.assertEqual(
+                len(store.query_sources(runnable_only=True, limit=None)), expected_runnable
+            )
+            self.assertEqual(len(store.query_sources(pure_only=True, limit=None)), 1176)
             self.assertEqual(len(store.query_sources(enabled_only=True)), 0)
 
     def test_tampered_state_cannot_enable_javascript_source(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             data_dir = Path(tmp) / "legado"
-            store = LegadoSourceStore(data_dir)
-            source = {
-                "bookSourceUrl": "https://js.example.test",
-                "bookSourceName": "JS 书源",
-                "searchUrl": "/s",
-                "ruleSearch": {"name": "@js: result"},
-            }
-            summary = store.import_from_text(json.dumps(source), default_enabled=True)
-            self.assertEqual(summary["js"], 1)
-            self.assertEqual(store.query_sources(enabled_only=True), [])
-            state_path = data_dir / "legado_sources.json"
-            saved = json.loads(state_path.read_text(encoding="utf-8"))
-            saved["sources"][0]["supports_js"] = True
-            saved["sources"][0]["enabled"] = True
-            state_path.write_text(json.dumps(saved, ensure_ascii=False), encoding="utf-8")
-            reloaded = LegadoSourceStore(data_dir)
-            record = reloaded.query_sources(limit=None)[0]
-            self.assertFalse(record.supports_js)
-            self.assertFalse(record.enabled)
+            # This legacy tampering case only applies when no JS runtime is
+            # available.  With V8 installed the same source is legitimately
+            # runnable and can be enabled; the explicit fallback is tested here.
+            with mock.patch(
+                "minireader.plugins.builtin.online_books.legado_store.js_engine_available",
+                return_value=False,
+            ):
+                store = LegadoSourceStore(data_dir)
+                source = {
+                    "bookSourceUrl": "https://js.example.test",
+                    "bookSourceName": "JS 书源",
+                    "searchUrl": "/s",
+                    "ruleSearch": {"name": "@js: result"},
+                }
+                summary = store.import_from_text(json.dumps(source), default_enabled=True)
+                self.assertEqual(summary["js"], 1)
+                self.assertEqual(store.query_sources(enabled_only=True), [])
+                state_path = data_dir / "legado_sources.json"
+                saved = json.loads(state_path.read_text(encoding="utf-8"))
+                saved["sources"][0]["supports_js"] = True
+                saved["sources"][0]["enabled"] = True
+                state_path.write_text(
+                    json.dumps(saved, ensure_ascii=False), encoding="utf-8"
+                )
+                reloaded = LegadoSourceStore(data_dir)
+                record = reloaded.query_sources(limit=None)[0]
+                self.assertFalse(record.supports_js)
+                self.assertFalse(record.enabled)
+                self.assertFalse(reloaded.set_enabled(record.source_id, True))
+                self.assertNotIn(record.source_id, [r.source_id for r in reloaded.query_sources(enabled_only=True)])
+                reloaded.close()
 
 
 class LegadoLocalServerEndToEndTests(unittest.TestCase):

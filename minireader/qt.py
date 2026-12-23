@@ -180,6 +180,7 @@ QGraphicsOpacityEffect = QtWidgets.QGraphicsOpacityEffect
 QScrollArea = QtWidgets.QScrollArea
 QSizeGrip = QtWidgets.QSizeGrip
 QFileDialog = QtWidgets.QFileDialog
+QInputDialog = QtWidgets.QInputDialog
 QDialog = QtWidgets.QDialog
 QDialogButtonBox = QtWidgets.QDialogButtonBox
 QSlider = QtWidgets.QSlider
