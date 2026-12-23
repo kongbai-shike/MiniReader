@@ -38,19 +38,19 @@ chcp 65001 >nul
 set PYTHONIOENCODING=utf-8
 
 set PY=py -3.12
-set PYI=%PY% -m PyInstaller
-
-rem --- preflight: interpreter present, and nobody holding the output folder ---
 %PY% -c "import sys" >nul 2>nul
-if errorlevel 1 (
-    echo.
-    echo   Python was not found as 'py -3.12'. PyInstaller is installed for 3.12,
-    echo   so the build needs exactly that interpreter.
-    echo   Install: https://www.python.org/downloads/
-    echo.
-    pause
-    exit /b 1
-)
+if not errorlevel 1 goto :have_py
+set PY=py -3
+%PY% -c "import sys" >nul 2>nul
+if not errorlevel 1 goto :have_py
+echo.
+echo   Python was not found via 'py -3.12' or 'py -3'.
+echo   Install Python 3.12+: https://www.python.org/downloads/
+echo.
+pause
+exit /b 1
+:have_py
+set PYI=%PY% -m PyInstaller
 
 rem A running MiniReader.exe locks every DLL under dist\NAME\_internal, so
 rem PyInstaller cannot clean that folder and dies with a PermissionError.

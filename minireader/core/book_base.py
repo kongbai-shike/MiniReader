@@ -97,6 +97,42 @@ class BookBase:
     #: KIND_TEXT or KIND_COMIC.
     kind: str = KIND_TEXT
 
+    #: 是否由本机文件打开。只有本地书才进入 library.json / progress.json；
+    #: 插件提供的网络书、生成内容等把这里设为 False，并自行处理书架与进度。
+    is_local: bool = True
+
+    #: 以下都只是给"半成品"子类的安全默认值：具备真实数据的子类（Book、
+    #: ComicBook 以及插件自己的书）会用字段/属性/方法覆盖它们，窗口因此可以
+    #: 用同一套代码接住任意 BookBase 子类，而不必到处 getattr 兜底。
+    #:
+    #: 默认值放在 ``__getattr__`` 而不是类属性上：``Book`` 是 ``@dataclass``，
+    #: 而 dataclass 会把基类上的同名类属性当成字段默认值，从而打乱它原本
+    #: "必填字段在前、带默认值字段在后"的顺序。注解只作类型说明、不赋值。
+    title: str
+    path: str
+    id: str
+    size: int
+    encoding_label: str
+    confident: bool
+    chapters: tuple | list
+
+    _SAFE_DEFAULTS = {
+        "title": "",
+        "path": "",
+        "id": "",
+        "size": 0,
+        "encoding_label": "",
+        "confident": True,
+        "chapters": (),
+    }
+
+    def __getattr__(self, name: str):
+        """Only called when normal lookup fails: defaults for missing fields."""
+        defaults = BookBase._SAFE_DEFAULTS
+        if name in defaults:
+            return defaults[name]
+        raise AttributeError(f"{type(self).__name__!s} object has no attribute {name!r}")
+
     #: How many positions this book has: chapters for text, pages for comics.
     #:
     #: The default reads `chapter_count` by duck typing so that `Book` satisfies
@@ -105,7 +141,10 @@ class BookBase:
     #: overrides this with `len(self.pages)`.
     @property
     def position_count(self) -> int:
-        return int(getattr(self, "chapter_count", 0) or 0)
+        count = getattr(self, "chapter_count", None)
+        if count is None:
+            count = len(getattr(self, "chapters", ()) or ())
+        return int(count or 0)
 
     #: "章" or "页".
     @property
@@ -135,6 +174,40 @@ class BookBase:
     def to_record(self) -> dict:
         """The shelf row written into library.json. Subclasses override."""
         return {}
+
+    def clamp(self, index: int) -> int:
+        """Clamp *index* into ``0 .. position_count - 1`` (0 for an empty book)."""
+        count = self.position_count
+        if count <= 0:
+            return 0
+        try:
+            value = int(index)
+        except (TypeError, ValueError):
+            value = 0
+        return max(0, min(value, count - 1))
+
+    def chapter(self, index: int):
+        """The chapter metadata object at *index*, or None when out of range."""
+        try:
+            return self.chapters[index]
+        except (IndexError, TypeError):
+            return None
+
+    def chapter_body(self, index: int) -> str:
+        """Plain text of chapter *index* as ReaderView expects it."""
+        return ""
+
+    def split_summary(self) -> str:
+        """One-line reading summary for the status tooltip."""
+        return self.describe()
+
+    def save_progress(self, position) -> None:
+        """Optional hook: the window hands non-local books their progress here.
+
+        Local books keep using progress.json; plugin/network books override this
+        (or ``on_progress``) and never touch ``settings.last_book``.
+        """
+        return None
 
     @classmethod
     def from_path(cls, path, **kwargs) -> "BookBase":

@@ -16,6 +16,7 @@
 这一步。对比数据见 README 的「打包」一章。
 """
 
+import importlib.util
 import os
 from pathlib import Path
 
@@ -25,6 +26,13 @@ ONEFILE = os.environ.get("MR_ONEFILE", "") not in ("", "0", "false", "False", "n
 CONSOLE = os.environ.get("MR_CONSOLE", "") not in ("", "0", "false", "False", "no")
 DROP_SOFTWARE_OPENGL = os.environ.get("MR_DROP_OPENGL", "") not in (
     "", "0", "false", "False", "no",
+)
+# 默认优先打 PySide6（可带上 QtWebEngineWidgets 支持摸鱼网页小窗）；
+# 若需要最小体积 PyQt5 包，可传 MR_BINDING=pyqt5。
+_REQ_BINDING = os.environ.get("MR_BINDING", "").strip().lower()
+USE_PYSIDE6 = (
+    _REQ_BINDING != "pyqt5"
+    and importlib.util.find_spec("PySide6") is not None
 )
 
 ICON = ROOT / "assets" / "minireader.ico"
@@ -45,30 +53,30 @@ for _needed, _hint in (
 # 这份清单是「宁少勿多」的：只排除确定用不到的整块。像 email / http / urllib /
 # logging / xml 这些虽然也用不到，但排除它们的收益只有几百 KB，而一旦撞上某个间接
 # import 就是打包版本直接崩溃——不值。
+_OTHER_BINDINGS = (
+    ["PyQt5", "PyQt6", "PySide2", "shiboken2"]
+    if USE_PYSIDE6
+    else [
+        "PySide2", "PySide6", "PyQt6", "shiboken2", "shiboken6",
+        # --- 用不到的 Qt5 模块（PyQt5 轻量打包模式）---
+        "PyQt5.QtQml", "PyQt5.QtQuick", "PyQt5.QtQuickWidgets", "PyQt5.QtQuick3D",
+        "PyQt5.QtWebEngine", "PyQt5.QtWebEngineCore", "PyQt5.QtWebEngineWidgets",
+        "PyQt5.QtWebChannel", "PyQt5.QtWebSockets", "PyQt5.QtWebView",
+        "PyQt5.QtMultimedia", "PyQt5.QtMultimediaWidgets",
+        "PyQt5.QtSql",
+        "PyQt5.QtSvg", "PyQt5.QtPrintSupport",
+        "PyQt5.QtBluetooth", "PyQt5.QtNfc", "PyQt5.QtPositioning", "PyQt5.QtLocation",
+        "PyQt5.QtSensors", "PyQt5.QtSerialPort", "PyQt5.QtXml", "PyQt5.QtXmlPatterns",
+        "PyQt5.QtDBus", "PyQt5.QtDesigner", "PyQt5.QtHelp", "PyQt5.QtTest",
+        "PyQt5.QtOpenGL", "PyQt5.QtCharts", "PyQt5.QtDataVisualization",
+        "PyQt5.QtTextToSpeech", "PyQt5.QtGamepad", "PyQt5.QtRemoteObjects",
+        "PyQt5.Qt3DCore", "PyQt5.Qt3DRender", "PyQt5.Qt3DInput", "PyQt5.Qt3DLogic",
+        "PyQt5.Qt3DAnimation", "PyQt5.Qt3DExtras", "PyQt5.uic",
+    ]
+)
+
 EXCLUDES = [
-    # --- 其它 Qt 绑定：装都没装，但排掉可以让 PyInstaller 少找一圈 ---
-    # 注意：这里排的是**整个另一种绑定**（本机绑定是 PyQt5），不是它下面的某个 Qt
-    # 模块。PyQt5.QtNetwork 见下方说明——单实例要用，不能排；在装了 PySide6 的
-    # 机器上打包时，应改用 PySide6 绑定并保留 PySide6.QtNetwork（已在 hiddenimports）。
-    "PySide2", "PySide6", "PyQt6", "shiboken2", "shiboken6",
-    # --- 用不到的 Qt 模块 ---
-    # PyQt5.QtNetwork **必须保留**：main.py 的单实例握手（QLocalServer/QLocalSocket，
-    # Windows 上是命名管道）就靠它。曾经这里排掉了它、bin 裁剪又丢了 Qt5Network.dll，
-    # 结果是双击第二个实例不会退出、各自开窗。模块（.pyd）保留在 hiddenimports，
-    # 运行库 Qt5Network.dll 保留在 KEEP_QT_BIN，两处缺一不可。
-    "PyQt5.QtQml", "PyQt5.QtQuick", "PyQt5.QtQuickWidgets", "PyQt5.QtQuick3D",
-    "PyQt5.QtWebEngine", "PyQt5.QtWebEngineCore", "PyQt5.QtWebEngineWidgets",
-    "PyQt5.QtWebChannel", "PyQt5.QtWebSockets", "PyQt5.QtWebView",
-    "PyQt5.QtMultimedia", "PyQt5.QtMultimediaWidgets",
-    "PyQt5.QtSql",              # 书签用的是 Python 自带的 sqlite3，不是 QtSql
-    "PyQt5.QtSvg", "PyQt5.QtPrintSupport",
-    "PyQt5.QtBluetooth", "PyQt5.QtNfc", "PyQt5.QtPositioning", "PyQt5.QtLocation",
-    "PyQt5.QtSensors", "PyQt5.QtSerialPort", "PyQt5.QtXml", "PyQt5.QtXmlPatterns",
-    "PyQt5.QtDBus", "PyQt5.QtDesigner", "PyQt5.QtHelp", "PyQt5.QtTest",
-    "PyQt5.QtOpenGL", "PyQt5.QtCharts", "PyQt5.QtDataVisualization",
-    "PyQt5.QtTextToSpeech", "PyQt5.QtGamepad", "PyQt5.QtRemoteObjects",
-    "PyQt5.Qt3DCore", "PyQt5.Qt3DRender", "PyQt5.Qt3DInput", "PyQt5.Qt3DLogic",
-    "PyQt5.Qt3DAnimation", "PyQt5.Qt3DExtras", "PyQt5.uic",
+    *_OTHER_BINDINGS,
     # --- 用不到的标准库 / 打包工具链 ---
     "tkinter",                  # 本项目是 Qt 程序，但很多环境下 tkinter 会被捎带进来
     "unittest",                 # 测试从源码跑，不进 exe
@@ -203,6 +211,13 @@ KEEP_QT_BIN = {
 DROP_SOFTWARE_OPENGL = os.environ.get("MR_DROP_OPENGL", "") not in (
     "", "0", "false", "False", "no",
 )
+# 默认优先打 PySide6（可带上 QtWebEngineWidgets 支持摸鱼网页小窗）；
+# 若需要最小体积 PyQt5 包，可传 MR_BINDING=pyqt5。
+_REQ_BINDING = os.environ.get("MR_BINDING", "").strip().lower()
+USE_PYSIDE6 = (
+    _REQ_BINDING != "pyqt5"
+    and importlib.util.find_spec("PySide6") is not None
+)
 
 # ANGLE（libEGL / libGLESv2 / d3dcompiler_47，约 7.2 MB）是 Direct3D 那一路兜底。
 # 默认丢掉：它不是最后一环，后面的 opengl32sw 还在；而留着它的收益只体现在
@@ -260,6 +275,22 @@ def _trim(entries, what: str):
 # ---------------------------------------------------------------------------
 # 3. 打包
 # ---------------------------------------------------------------------------
+BUILTIN_PLUGINS = ROOT / "minireader" / "plugins" / "builtin"
+_DATAS = [(str(ICON), "assets")]
+if BUILTIN_PLUGINS.is_dir():
+    _DATAS.append((str(BUILTIN_PLUGINS), "minireader/plugins/builtin"))
+
+_HIDDENIMPORTS = [
+    "PySide6.QtNetwork" if USE_PYSIDE6 else "PyQt5.QtNetwork",
+    "minireader.ui.online_books_dialog",
+    "minireader.ui.web_reader_dialog",
+]
+if USE_PYSIDE6 and importlib.util.find_spec("PySide6.QtWebEngineWidgets") is not None:
+    _HIDDENIMPORTS.extend([
+        "PySide6.QtWebEngineWidgets",
+        "PySide6.QtWebEngineCore",
+    ])
+
 a = Analysis(
     # 入口必须是根目录的 main.py（不是 tools/frozen_entry.py）：单实例握手
     # （signal_existing_instance 客户端 + SingleInstanceServer 服务端）、日志落盘、
@@ -273,11 +304,13 @@ a = Analysis(
     # 托盘图标（ui/tray.py 优先读 assets/minireader.ico，见 app_paths.resource_path）。
     # 等价于命令行 --add-data "assets/minireader.ico;assets"；不带它时托盘会退回
     # QPainter 现画的兜底图标，exe 图标和托盘图标就不一致了。
-    datas=[(str(ICON), "assets")],
+    # 内置插件目录（minireader/plugins/builtin）通过 importlib 按文件路径动态加载，
+    # 需随数据文件打包；其延迟导入的在线书界面模块也加入 hiddenimports。
+    datas=_DATAS,
     # QtNetwork 是在 minireader/qt.py 里用 importlib 动态导入的，静态分析看不到，
     # 必须显式声明，两种绑定各列一份：本机装哪个就打进哪个，另一份只产生一条
     # "hidden import not found" 提示（不影响构建）。
-    hiddenimports=["PyQt5.QtNetwork", "PySide6.QtNetwork"],
+    hiddenimports=_HIDDENIMPORTS,
     hookspath=[],
     hooksconfig={},
     runtime_hooks=[],

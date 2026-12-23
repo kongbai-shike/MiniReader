@@ -53,7 +53,9 @@ edge presses.
 
 from __future__ import annotations
 
+import logging
 import os
+import threading
 
 from .. import snap as snapmod
 from .. import win32
@@ -74,6 +76,7 @@ from ..hotkeys import (
     parse_to_vks,
     register_all,
 )
+from ..plugins import PluginManager
 from ..qt import (
     EDGE_BOTTOM,
     EDGE_LEFT,
@@ -109,6 +112,7 @@ from ..qt import (
     QToolTip,
     QVBoxLayout,
     QWidget,
+    Signal,
     Qt,
     EVENT_ACTIVATION_CHANGE,
     exec_dialog,
@@ -132,11 +136,14 @@ from ..storage import (
 from .autoscroll import AutoScroller
 from .comic_cache import DEFAULT_CACHE_MB
 from .comic_reader import PRELOAD_RADIUS, ComicReader
+from .plugin_manager_dialog import PluginManagerDialog
 from .reader import ReaderView
 from .settings_dialog import SettingsDialog
 from . import theme
 from .theme import ACTIVE_EXTRAS, PALETTE
 from .toc_panel import TocPanel
+
+logger = logging.getLogger(__name__)
 
 FRAME = 4           # width of the uncovered border: frame + resize hot zone
 RESIZE_MARGIN = 8   # how far inside the frame a press still counts as a resize
@@ -632,6 +639,9 @@ class PdfKindDialog(QDialog):
 class MiniWindow(QWidget):
     """Owns the book, the reader, and every piece of persisted state."""
 
+    # 插件的工作线程不能直接碰 Qt 控件：用队列连接把刷新请求送回 GUI 线程。
+    plugin_refresh_requested = Signal(object)
+
     def __init__(
         self,
         settings: Settings,
@@ -639,8 +649,10 @@ class MiniWindow(QWidget):
         library: Library,
         hotkeys=None,
         store_path: str | os.PathLike[str] | None = None,
+        plugin_manager: PluginManager | None = None,
     ) -> None:
         super().__init__()
+        self.plugin_refresh_requested.connect(self._on_plugin_refresh_book)
         self.settings = settings
         self.progress = progress
         self.library = library
@@ -700,6 +712,13 @@ class MiniWindow(QWidget):
         # 打开中的设置对话框（没有就是 None）。顶栏 🌙 与设置页下拉是两个入口，
         # 靠它把主题状态互相灌过去，免得两处显示不一致。
         self._settings_dialog = None
+        # 插件管理窗口（非模态）。插件入口在顶栏 🧩 的下拉里，没有常驻占位。
+        self._plugin_dialog = None
+        self._plugins_menu = None
+        # 已生效的插件入口：(plugin_id, entry_id) -> PluginEntrySpec。
+        # 管理器发布/撤回入口时由 _on_plugin_entry_registered 维护。
+        self._plugin_entries: dict[tuple[str, str], object] = {}
+        self._last_plugin_message = ""
         # 打开设置对话框那一刻的主题。下拉是实时预览（不落盘），取消时要切回这里。
         self._theme_before_dialog = theme.CURRENT
         # 🎚 的快捷浮层。懒创建：不点开就一直不存在，省得每次启动都多一个原生窗口。
@@ -781,6 +800,225 @@ class MiniWindow(QWidget):
         self._restore_geometry()
         self.apply_disguise()
         self.apply_opacity(self.settings.target_opacity(active=True), animate=False)
+        # 插件在界面搭好后再启动：on_load / on_enable 可能立刻注册入口或
+        # 通过 ctx.show_message 往状态栏写字，那时这些控件必须已经存在。
+        self.plugin_manager = (
+            plugin_manager if plugin_manager is not None else self._create_plugin_manager()
+        )
+        self._bind_plugin_manager_host()
+        self._start_plugins()
+
+    # ---- plugins ---------------------------------------------------------
+
+    def _create_plugin_manager(self) -> PluginManager:
+        """构造默认宿主管理器；外部（测试）可直接传 plugin_manager 覆盖。"""
+        return PluginManager(
+            open_book_cb=self._plugin_open_book,
+            register_entry_cb=self._on_plugin_entry_registered,
+            unregister_entry_cb=self._on_plugin_entry_unregistered,
+            show_message_cb=self._plugin_show_message,
+            current_theme_cb=lambda: theme.CURRENT,
+            refresh_book_cb=self._plugin_refresh_book,
+            host_window_cb=lambda: self,
+        )
+
+    def _bind_plugin_manager_host(self) -> None:
+        """把外部注入、尚未接线的管理器回调接到本窗口。
+
+        默认管理器在 :meth:`_create_plugin_manager` 里已带回调；测试直接注入
+        ``PluginManager(...)`` 时往往不填回调，这里补齐缺省项，同时不覆盖调用方
+        自己设置过的回调。
+        """
+        manager = self.plugin_manager
+        bindings = (
+            ("open_book_cb", self._plugin_open_book),
+            ("register_entry_cb", self._on_plugin_entry_registered),
+            ("unregister_entry_cb", self._on_plugin_entry_unregistered),
+            ("show_message_cb", self._plugin_show_message),
+            ("current_theme_cb", lambda: theme.CURRENT),
+            ("refresh_book_cb", self._plugin_refresh_book),
+            ("host_window_cb", lambda: self),
+        )
+        for attr, callback in bindings:
+            try:
+                if hasattr(manager, attr) and getattr(manager, attr, None) is None:
+                    setattr(manager, attr, callback)
+            except Exception:
+                logger.exception("cannot bind plugin manager callback %s", attr)
+
+    def _start_plugins(self) -> None:
+        """按 plugins_state.json 恢复启用状态；任何失败都留在插件自身。"""
+        try:
+            self.plugin_manager.enable_all_saved()
+        except Exception:
+            logger.exception("plugin startup failed; host continues without plugins")
+
+    def _plugin_open_book(self, book) -> None:
+        """ctx.open_book 的宿主实现：交给现有 ReaderView / 窗口管线。"""
+        if book is None:
+            return
+        self.set_book(book)
+
+    def _plugin_show_message(self, title: str, message: str, level: str = "info") -> None:
+        """在底栏状态区显示插件消息，不用模态弹窗打断阅读。"""
+        text = f"{title}：{message}" if title and message else (title or message or "")
+        text = str(text)
+        self._last_plugin_message = text
+        label = getattr(self, "status_label", None)
+        if label is not None:
+            label.setText(text.replace("\n", " "))
+            label.setToolTip(text)
+        try:
+            QToolTip.showText(
+                self.mapToGlobal(QPoint(max(0, self.width() // 2), max(0, self.height() - 56))),
+                text,
+                self,
+            )
+        except RuntimeError:
+            pass
+
+    def _plugin_refresh_book(self, book) -> None:
+        """宿主的 ``ctx.refresh_book(book)``：异步章节就绪后重绘当前章。
+
+        可能在插件的后台线程被调用。主线程直接处理；其他线程经队列信号
+        回到 GUI 线程，绝不让工作线程触碰控件。
+        """
+        if book is None:
+            return
+        if threading.current_thread() is threading.main_thread():
+            self._on_plugin_refresh_book(book)
+            return
+        try:
+            self.plugin_refresh_requested.emit(book)
+        except RuntimeError:
+            # 窗口已在关闭/销毁途中，丢弃迟到的刷新请求即可。
+            pass
+
+    def _on_plugin_refresh_book(self, book) -> None:
+        """GUI 线程侧：只有仍是正在看的书才重绘，保留当前章与章内位置。"""
+        if book is None or threading.current_thread() is not threading.main_thread():
+            if book is not None:
+                self._plugin_refresh_book(book)
+            return
+        if self.book is not book:
+            return
+        if getattr(book, "kind", None) != KIND_TEXT:
+            return
+        try:
+            offset = self.reader.current_offset()
+        except Exception:  # noqa: BLE001 - 位置读不到就回到章首，不影响重绘
+            offset = 0
+        try:
+            self.show_chapter(offset=offset)
+            self._refresh_toc()
+        except RuntimeError:
+            # 窗口销毁过程中到达的刷新请求忽略。
+            pass
+
+    def _on_plugin_entry_registered(self, spec) -> None:
+        plugin_id = str(getattr(spec, "plugin_id", "") or "")
+        entry_id = str(getattr(spec, "entry_id", "") or "")
+        if entry_id:
+            self._plugin_entries[(plugin_id, entry_id)] = spec
+
+    def _on_plugin_entry_unregistered(self, spec) -> None:
+        plugin_id = str(getattr(spec, "plugin_id", "") or "")
+        entry_id = str(getattr(spec, "entry_id", "") or "")
+        self._plugin_entries.pop((plugin_id, entry_id), None)
+
+    def _invoke_plugin_entry(self, callback) -> None:
+        """运行插件入口回调；异常已被管理器隔离，这里只兜底记录。"""
+        if not callable(callback):
+            return
+        try:
+            callback()
+        except Exception:
+            logger.exception("plugin entry callback failed")
+
+    def _build_plugins_menu(self) -> QMenu:
+        """构造 🧩 下拉菜单：动态插件入口 + 管理入口。每次现建，状态不陈旧。"""
+        menu = QMenu(self)
+        menu.setStyleSheet(reader_menu_qss())
+        specs = []
+        try:
+            specs = list(self.plugin_manager.get_entries()) if hasattr(self.plugin_manager, "get_entries") else list(self._plugin_entries.values())
+        except Exception:
+            specs = list(self._plugin_entries.values())
+        for spec in specs:
+            label = str(getattr(spec, "label", "") or getattr(spec, "entry_id", "") or "插件入口")
+            action = QAction(label, menu)
+            tip = str(getattr(spec, "tooltip", "") or "")
+            if tip:
+                action.setToolTip(tip)
+                action.setStatusTip(tip)
+            callback = getattr(spec, "callback", None)
+            action.triggered.connect(
+                lambda _checked=False, cb=callback: self._invoke_plugin_entry(cb)
+            )
+            menu.addAction(action)
+        if not specs:
+            empty = QAction("暂无已启用的插件入口", menu)
+            empty.setEnabled(False)
+            menu.addAction(empty)
+        menu.addSeparator()
+        manage = QAction("插件管理…", menu)
+        manage.triggered.connect(lambda _checked=False: self.open_plugin_manager())
+        menu.addAction(manage)
+        return menu
+
+    def _show_plugins_menu(self, *_args) -> None:
+        menu = self._build_plugins_menu()
+        self._plugins_menu = menu
+        button = getattr(self, "plugins_button", None)
+        if button is not None:
+            menu.popup(button.mapToGlobal(QPoint(0, button.height())))
+        else:
+            menu.popup(QCursor.pos())
+
+    def open_plugin_manager(self):
+        """打开（或前置）非模态插件管理窗口。"""
+        dialog = getattr(self, "_plugin_dialog", None)
+        if dialog is not None:
+            try:
+                dialog.refresh()
+                dialog.show()
+                dialog.raise_()
+                dialog.activateWindow()
+                self.refresh_opacity()
+                return dialog
+            except RuntimeError:
+                self._plugin_dialog = None
+        dialog = PluginManagerDialog(self.plugin_manager, self)
+        if getattr(self.settings, "hide_from_taskbar", False):
+            dialog.setWindowFlag(Qt.Tool, True)
+        dialog.setAttribute(Qt.WA_DeleteOnClose, True)
+        dialog.finished.connect(self._on_plugin_dialog_finished)
+        self._plugin_dialog = dialog
+        self._dialog_open = True
+        self.refresh_opacity()
+        dialog.show()
+        dialog.raise_()
+        dialog.activateWindow()
+        return dialog
+
+    def _on_plugin_dialog_finished(self, *_args) -> None:
+        self._plugin_dialog = None
+        self._dialog_open = False
+        self.refresh_opacity()
+
+    def _notify_plugins_theme(self, name: str) -> None:
+        manager = getattr(self, "plugin_manager", None)
+        if manager is not None:
+            try:
+                manager.notify_theme_changed(name)
+            except Exception:
+                logger.exception("plugin theme notification failed")
+        dialog = getattr(self, "_plugin_dialog", None)
+        if dialog is not None:
+            try:
+                dialog.apply_theme()
+            except RuntimeError:
+                self._plugin_dialog = None
 
     # ---- construction ----------------------------------------------------
 
@@ -853,6 +1091,15 @@ class MiniWindow(QWidget):
         self.theme_button.setMinimumSize(TITLE_BTN_MIN, TITLE_BTN_MIN)
         self.theme_button.clicked.connect(self.toggle_theme)
         bar_layout.addWidget(self.theme_button)
+
+        # 插件入口总在主题钮右侧、漫画专属按钮左侧；不放进 30px 底栏，底栏
+        # 已有「翻页/目录/设置」三组控件的布局约束保持不变。
+        self.plugins_button = QToolButton()
+        self.plugins_button.setText("🧩")
+        self.plugins_button.setToolTip("插件扩展与管理")
+        self.plugins_button.setMinimumSize(TITLE_BTN_MIN, TITLE_BTN_MIN)
+        self.plugins_button.clicked.connect(self._show_plugins_menu)
+        bar_layout.addWidget(self.plugins_button)
 
         # 漫画专属的两个循环切换钮。放标题栏而不是 30px 底栏：底栏已经有"翻页/目录/设置"
         # 三组控件，还有一条"397px 宽下三组不重叠"的既有断言，塞不下第四个。
@@ -1143,6 +1390,7 @@ class MiniWindow(QWidget):
         self._sync_theme_controls()
         if persist:
             self.settings.save(self._settings_path)
+        self._notify_plugins_theme(resolved)
         return resolved
 
     def _sync_theme_controls(self) -> None:
@@ -2196,9 +2444,11 @@ class MiniWindow(QWidget):
         self.show_chapter(offset=offset or 0)
         self.title_label.setText(book.title)
         self.title_label.setToolTip(f"{book.title}\n{book.describe()}")
-        self.set_warning("编码可能不准，可在设置里手动指定" if not book.confident else "")
-        self.library.record(book.to_record())
-        self.library.save()
+        confident = bool(getattr(book, "confident", True))
+        self.set_warning("编码可能不准，可在设置里手动指定" if not confident else "")
+        if getattr(book, "is_local", True):
+            self.library.record(book.to_record())
+            self.library.save()
         self.persist_progress()
         # 换书就要换目录和书签：面板可能正开着，而它上面还挂着上一本书的章节。
         self._refresh_toc()
@@ -2842,6 +3092,9 @@ class MiniWindow(QWidget):
         self.chapter_label.setText("")
         self.progress_label.setText("")
         self.status_label.setText("打不开这本书" if failure else "还没有打开文件")
+        # 占位摘要没有详情可讲；清掉上一次插件消息留下的完整 tooltip，
+        # 免得鼠标停在「还没有打开文件」上还冒出旧通知。
+        self.status_label.setToolTip("")
         self._sync_comic_buttons()
 
     # ---- status ----------------------------------------------------------
@@ -2880,15 +3133,20 @@ class MiniWindow(QWidget):
                 size = f"{page.width}×{page.height}"
             return [part for part in (title, size, self._comic_reader.zoom_tip(), book.source_label) if part]
         chapter = book.chapter(self.chapter_index)
-        title = (chapter.title if chapter else "") or ""
+        title = (getattr(chapter, "title", "") if chapter else "") or ""
         if len(title) > TITLE_MAX:
             title = title[: TITLE_MAX - 1] + "…"
-        return [part for part in (title, book.encoding_label, human_size(book.size)) if part]
+        encoding = getattr(book, "encoding_label", "") or ""
+        size = getattr(book, "size", 0) or 0
+        return [part for part in (title, encoding, human_size(size) if size else "") if part]
 
     def _status_tip(self, book) -> str:
         if book.kind == KIND_COMIC:
             return "\n".join(part for part in (book.title, book.describe(), *book.notes) if part)
-        return book.split_summary()
+        summary = getattr(book, "split_summary", None)
+        if callable(summary):
+            return summary()
+        return str(getattr(book, "title", "") or "")
 
     def _page_title(self) -> str:
         """The current page's file name, for the bottom bar. Truncated like a chapter."""
@@ -3348,7 +3606,7 @@ class MiniWindow(QWidget):
         before touching the store - `persist_progress()` runs on every page turn
         and must not do a dictionary lookup for a TXT.
         """
-        if self.book is None or _ext_of(self.book.path) not in DUAL_IDENTITY_EXTS:
+        if self.book is None or _ext_of(getattr(self.book, "path", "")) not in DUAL_IDENTITY_EXTS:
             return ""
         return self.progress.get(self.book.id).pdf_kind
 
@@ -3365,6 +3623,18 @@ class MiniWindow(QWidget):
             return
         # An explicit save supersedes the pending debounced one.
         self._progress_timer.stop()
+        if not getattr(self.book, "is_local", True):
+            # 插件书（网络书/生成内容）有自己的进度：不写 progress.json，也绝不
+            # 覆盖 settings.last_book；只在书自己提供保存钩子时交给它。
+            hook = getattr(self.book, "save_progress", None) or getattr(
+                self.book, "on_progress", None
+            )
+            if callable(hook):
+                try:
+                    hook(self.current_progress())
+                except Exception:
+                    logger.exception("plugin book save_progress failed")
+            return
         self.progress.put(self.book.id, self.current_progress())
         self.progress.save()
         if self.settings.last_book != self.book.path:
@@ -3390,6 +3660,12 @@ class MiniWindow(QWidget):
             if not self.boss_hidden:
                 self.hide_to_boss()
             return
+        manager = getattr(self, "plugin_manager", None)
+        if manager is not None:
+            try:
+                manager.unload_all()
+            except Exception:
+                logger.exception("plugin shutdown failed")
         self.persist_progress()
         self.save_geometry()
         # 关窗口必须停掉自动滚动定时器：它每 40ms 动一次滚动条，留着就是个关了窗还在跑的

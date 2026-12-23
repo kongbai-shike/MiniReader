@@ -1,0 +1,14 @@
+{
+  "id": "online_books",
+  "name": "在线电子书",
+  "version": "1.0.0",
+  "author": "MiniReader",
+  "description": "在线电子书阅读支持：书架、历史、章节缓存与异步章节加载。",
+  "min_app_version": "1.0.1",
+  "entry": "plugin:create_plugin",
+  "capabilities": [
+    "book_provider",
+    "online_reading"
+  ],
+  "settings_schema": {}
+}

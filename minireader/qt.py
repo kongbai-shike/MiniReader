@@ -63,6 +63,49 @@ def _qtnetwork(name: str):
 QLocalServer = _qtnetwork("QLocalServer")
 QLocalSocket = _qtnetwork("QLocalSocket")
 
+
+def load_qtwebengine():
+    """Lazily import QtWebEngine classes for the optional web-reader panel.
+
+    Returns ``(QWebEngineView, QWebEngineProfile, QWebEnginePage)`` on success,
+    or ``(None, None, None)`` when the binding or its WebEngine component is
+    not installed.  Nothing is imported at module import time: the ordinary
+    reader starts without loading the Chromium-based WebEngine stack.
+
+    PySide6 6.x keeps the view in ``QtWebEngineWidgets`` and the profile/page
+    in ``QtWebEngineCore``.  Older Qt 5 layouts (and PyQt5) expose all three
+    from ``QtWebEngineWidgets``.
+    """
+    from importlib import import_module
+
+    try:
+        if BINDING == "PySide6":
+            widgets = import_module("PySide6.QtWebEngineWidgets")
+            try:
+                core = import_module("PySide6.QtWebEngineCore")
+            except ImportError:
+                core = widgets
+            view_cls = getattr(widgets, "QWebEngineView", None)
+            profile_cls = getattr(core, "QWebEngineProfile", None) or getattr(
+                widgets, "QWebEngineProfile", None
+            )
+            page_cls = getattr(core, "QWebEnginePage", None) or getattr(
+                widgets, "QWebEnginePage", None
+            )
+        else:
+            widgets = import_module("PyQt5.QtWebEngineWidgets")
+            view_cls = getattr(widgets, "QWebEngineView", None)
+            profile_cls = getattr(widgets, "QWebEngineProfile", None)
+            page_cls = getattr(widgets, "QWebEnginePage", None)
+        if view_cls is None or profile_cls is None or page_cls is None:
+            return None, None, None
+        return view_cls, profile_cls, page_cls
+    except (ImportError, OSError, AttributeError):
+        # A missing QtWebEngine module or its native process binary (OSError)
+        # must only disable the optional panel, never break the host.
+        return None, None, None
+
+
 # ---------------------------------------------------------------------------
 # Flat enum aliases. PySide6 and PyQt5 both accept these; PyQt6 would not.
 # ---------------------------------------------------------------------------
@@ -71,6 +114,7 @@ Qt = QtCore.Qt
 QPoint = QtCore.QPoint
 QRect = QtCore.QRect
 QTimer = QtCore.QTimer
+QThread = QtCore.QThread
 QElapsedTimer = QtCore.QElapsedTimer
 QEasingCurve = QtCore.QEasingCurve
 QVariantAnimation = QtCore.QVariantAnimation
@@ -121,6 +165,7 @@ QByteArray = QtCore.QByteArray
 QApplication = QtWidgets.QApplication
 QWidget = QtWidgets.QWidget
 QTextEdit = QtWidgets.QTextEdit
+QPlainTextEdit = QtWidgets.QPlainTextEdit
 QVBoxLayout = QtWidgets.QVBoxLayout
 QHBoxLayout = QtWidgets.QHBoxLayout
 QGridLayout = QtWidgets.QGridLayout
@@ -166,6 +211,10 @@ QStyle = QtWidgets.QStyle
 QTabWidget = QtWidgets.QTabWidget
 QFontComboBox = QtWidgets.QFontComboBox
 QColorDialog = QtWidgets.QColorDialog
+# 插件管理对话框用它列出插件/入口；交给系统文件管理器打开插件目录用它。
+QListWidget = QtWidgets.QListWidget
+QListWidgetItem = QtWidgets.QListWidgetItem
+QDesktopServices = QtGui.QDesktopServices
 # 阶段 3：设置对话框的「漫画与 PDF」分区用下拉框选枚举值（PDF 判型、缩放、模式、綴じ方向）。
 # 用 QComboBox 而不是四个复选框组：每个字段都是"从几个互斥值里挑一个"，下拉框天然
 # 表达这件事，而且 currentData() 让值可以跟着行一起走，不必拿显示文本反查。

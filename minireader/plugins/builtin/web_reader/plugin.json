@@ -1,0 +1,14 @@
+{
+  "id": "web_reader",
+  "name": "摸鱼网页小窗",
+  "version": "1.0.0",
+  "author": "MiniReader",
+  "description": "嵌入式官方网页阅读小窗：使用独立配置目录的网页视图访问起点、微信读书、晋江等官方站点，仅提供浏览器壳，不抓取、不解析、不注入。",
+  "min_app_version": "1.0.1",
+  "entry": "plugin:create_plugin",
+  "capabilities": [
+    "web_reader",
+    "tool_panel"
+  ],
+  "settings_schema": {}
+}
