@@ -246,6 +246,7 @@ def _enum(owner, *names):
 # differently, and a wrong int here would silently make 失焦变淡 never fire.
 EVENT_ACTIVATION_CHANGE = int(getattr(QEvent, "ActivationChange", 99))
 EVENT_ACTIVATION_CHANGE = int(EVENT_ACTIVATION_CHANGE)
+EVENT_WIN_ID_CHANGE = int(getattr(QEvent, "WinIdChange", 203))
 
 TRAY_TRIGGER = _enum(QSystemTrayIcon, "Trigger")
 TRAY_DOUBLE_CLICK = _enum(QSystemTrayIcon, "DoubleClick")
@@ -386,6 +387,16 @@ def enable_high_dpi() -> None:
                 QApplication.setAttribute(attr, True)
             except Exception:  # noqa: BLE001 - a removed attribute must not be fatal
                 pass
+
+
+def enable_shared_opengl_contexts() -> None:
+    """Set AA_ShareOpenGLContexts before QApplication exists (needed when QtWebEngine loads lazily)."""
+    attr = getattr(Qt, "AA_ShareOpenGLContexts", None)
+    if attr is not None and QApplication.instance() is None:
+        try:
+            QApplication.setAttribute(attr, True)
+        except Exception:  # noqa: BLE001
+            pass
 
 
 def screen_rects() -> list[tuple[int, int, int, int]]:

@@ -25,12 +25,15 @@ if ROOT not in sys.path:
 
 from minireader import win32  # noqa: E402
 from minireader.qt import (  # noqa: E402
+    EVENT_WIN_ID_CHANGE,
     QApplication,
     QDialog,
     QEvent,
     QLabel,
     QPoint,
     QRect,
+    QWidget,
+    Qt,
     install_message_filter,
 )
 from minireader.storage import Library, ProgressStore, Settings, WAKE_FIELDS  # noqa: E402
@@ -523,6 +526,106 @@ class TestHotkeyConflictSave(StealthTestCase):
         self.dialog.wake_edit.set_spec("Ctrl+Alt")
         out = self.dialog.apply_to(Settings())
         self.assertEqual(out.stealth_wake_key, "Ctrl+Alt")
+
+
+class TestStealthOwnedToolWindowsAndHwndRebind(StealthTestCase):
+    """附属插件/网页小窗在隐私模式下的协同，以及 WinIdChange 后的热键重绑。"""
+
+    def test_owned_tool_window_keeps_stealth_awake_and_hides_together(self) -> None:
+        window = self.make_window()
+        window.setGeometry(100, 100, 320, 371)
+        _app.processEvents()
+
+        host_rect = self.enter_privacy(window)
+        self.freeze(window)
+        self.arm(window)
+
+        # Wake the host window.
+        self.cursor_at(host_rect.center())
+        self.keys_down = True
+        window._stealth_tick()
+        self.keys_down = False
+        window._stealth_tick()
+        self.assertTrue(window.isVisible())
+        self.assertTrue(window._stealth_awake)
+
+        # Open an owned non-modal tool window (mirrors WebReaderDialog / OnlineBooksDialog)
+        # positioned completely outside MiniWindow's own rect.
+        tool = QWidget(window)
+        tool.setWindowFlags(Qt.Tool | Qt.WindowTitleHint | Qt.WindowCloseButtonHint)
+        tool.setGeometry(700, 140, 560, 420)
+        tool.show()
+        _app.processEvents()
+        tool_rect = QRect(tool.geometry())
+        self.assertFalse(host_rect.intersects(tool_rect))
+
+        # Moving cursor inside the tool window must keep both windows visible.
+        self.cursor_at(tool_rect.center())
+        self.assertTrue(window._cursor_in_stealth_rect())
+        window._stealth_tick()
+        self.assertTrue(window.isVisible())
+        self.assertTrue(tool.isVisible())
+        self.assertTrue(window._stealth_awake)
+
+        # Moving cursor outside both windows hides both together.
+        self.cursor_outside(tool_rect)
+        self.assertFalse(window._cursor_in_stealth_rect())
+        window._stealth_tick()
+        self.assertFalse(window.isVisible())
+        self.assertFalse(tool.isVisible())
+        self.assertFalse(window._stealth_awake)
+
+        # Holding wake key while hovering the saved tool-window rect wakes both.
+        self.cursor_at(tool_rect.center())
+        self.keys_down = True
+        window._stealth_tick()
+        self.assertTrue(window.isVisible())
+        self.assertTrue(tool.isVisible())
+        self.assertTrue(window._stealth_awake)
+
+        # Closing the tool window stops counting its rect once hidden again.
+        tool._closed = True  # type: ignore[attr-defined]
+        tool.hide()
+        self.keys_down = False
+        self.cursor_at(tool_rect.center())
+        self.assertFalse(window._cursor_in_stealth_rect())
+        window._stealth_tick()
+        self.assertFalse(window.isVisible())
+
+        # Exiting stealth mode restores the host cleanly.
+        window.toggle_stealth_mode()
+        self.assertTrue(window.isVisible())
+        self.assertFalse(window._stealth_mode)
+
+    def test_win_id_change_rebinds_hotkeys_to_new_hwnd(self) -> None:
+        class _FakeHotkeys:
+            def __init__(self, initial_hwnd: int) -> None:
+                self._hwnd = initial_hwnd
+                self.reloaded: list[int] = []
+
+            def unregister_all(self) -> None:
+                return
+
+            def register(self, name: str, spec: str, hwnd: int):  # noqa: ARG002
+                self._hwnd = hwnd
+                self.reloaded.append(hwnd)
+                return True, spec
+
+        window = self.make_window()
+        fake_hotkeys = _FakeHotkeys(1111)
+        window.hotkeys = fake_hotkeys
+
+        real_hwnd_of = win32.hwnd_of
+        try:
+            win32.hwnd_of = lambda _w: 2222
+            QApplication.sendEvent(window, QEvent(QEvent.Type(EVENT_WIN_ID_CHANGE)))
+            _app.processEvents()
+        finally:
+            win32.hwnd_of = real_hwnd_of
+
+        self.assertEqual(fake_hotkeys._hwnd, 2222)
+        self.assertTrue(fake_hotkeys.reloaded)
+        self.assertTrue(all(h == 2222 for h in fake_hotkeys.reloaded))
 
 
 if __name__ == "__main__":

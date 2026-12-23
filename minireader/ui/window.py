@@ -115,6 +115,8 @@ from ..qt import (
     Signal,
     Qt,
     EVENT_ACTIVATION_CHANGE,
+    EVENT_WIN_ID_CHANGE,
+    enum_value,
     exec_dialog,
     event_global_pos,
     event_local_pos,
@@ -679,6 +681,9 @@ class MiniWindow(QWidget):
         #                 观察到一个「全部松开」的时刻才上膛。
         # _stealth_awake  窗口此刻是「被唤醒显示」的（而不是用户点托盘叫回来的）。
         self._stealth_rect = QRect()
+        self._stealth_child_rects: dict[int, tuple[QWidget, QRect]] = {}
+        self._boss_hidden_children: list[QWidget] = []
+        self._win_id_rebind_pending = False
         self._wake_codes: list[int] = []
         self._wake_armed = False
         self._stealth_awake = False
@@ -1881,12 +1886,49 @@ class MiniWindow(QWidget):
         active = self.isActiveWindow() or self._dialog_open
         self.apply_opacity(self.settings.target_opacity(active=active))
 
+    def event(self, event) -> bool:  # noqa: N802 - Qt override
+        if int(event.type()) == int(EVENT_WIN_ID_CHANGE):
+            try:
+                created = self.testAttribute(Qt.WA_WState_Created)
+            except Exception:  # noqa: BLE001
+                created = False
+            if created:
+                self._schedule_win_id_rebind()
+        return super().event(event)
+
     def changeEvent(self, event) -> None:  # noqa: N802
         super().changeEvent(event)
         # QEvent.ActivationChange is the reliable signal for a Qt.Tool window: focus
         # events do not fire for a top-level window that is already focused.
         if int(event.type()) == int(EVENT_ACTIVATION_CHANGE):
             self.refresh_opacity()
+
+    def _schedule_win_id_rebind(self) -> None:
+        if getattr(self, "_really_quit", False) or self._win_id_rebind_pending:
+            return
+        if getattr(self, "hotkeys", None) is None:
+            return
+        self._win_id_rebind_pending = True
+        QTimer.singleShot(0, self._handle_win_id_change)
+
+    def _handle_win_id_change(self) -> None:
+        """Qt 重建原生窗口后（如打开 QtWebEngine 网页小窗）重新绑定全局热键与伪装标题。"""
+        self._win_id_rebind_pending = False
+        if getattr(self, "_really_quit", False):
+            return
+        try:
+            if not self.testAttribute(Qt.WA_WState_Created):
+                return
+        except Exception:  # noqa: BLE001
+            return
+        hwnd = win32.hwnd_of(self)
+        if not hwnd:
+            return
+        if win32.IS_WINDOWS:
+            win32.set_window_text(hwnd, self.window_title())
+        hotkeys = getattr(self, "hotkeys", None)
+        if hotkeys is not None and hwnd != getattr(hotkeys, "_hwnd", None):
+            self.reload_hotkeys()
 
     # ---- 鼠标移出隐身 ----------------------------------------------------
 
@@ -3238,6 +3280,160 @@ class MiniWindow(QWidget):
             self._cancel_leave_hide()
             self.refresh_opacity()
 
+    def _stealth_owned_windows(self) -> list[QWidget]:
+        """Return non-popup child top-level windows (plugin dialogs, etc.) owned by self."""
+        popup_type = enum_value(Qt.Popup)
+        skip = getattr(self, "_opacity_popup", None)
+        windows: list[QWidget] = []
+        for child in self.children():
+            if child is skip or not isinstance(child, QWidget):
+                continue
+            if isinstance(child, QMenu):
+                continue
+            try:
+                if not child.isWindow():
+                    continue
+                if hasattr(child, "windowType") and enum_value(child.windowType()) == popup_type:
+                    continue
+                if getattr(child, "_closed", False):
+                    continue
+            except RuntimeError:
+                continue
+            windows.append(child)
+        return windows
+
+    def _stealth_visible_or_saved_rects(self) -> list[QRect]:
+        """Return active rects of self + open or stealth-hidden owned windows."""
+        rects: list[QRect] = []
+        if self._stealth_awake and self.isVisible():
+            live = QRect(self.geometry())
+            if live.isValid():
+                rects.append(live)
+        if not rects and self._stealth_rect.isValid():
+            rects.append(self._stealth_rect)
+
+        seen_ids: set[int] = set()
+        for win in self._stealth_owned_windows():
+            seen_ids.add(id(win))
+            try:
+                if win.isVisible() or (self._stealth_awake and getattr(win, "_hidden_by_host", False)):
+                    geom = QRect(win.geometry())
+                    if geom.isValid():
+                        rects.append(geom)
+                        continue
+            except RuntimeError:
+                continue
+            saved = self._stealth_child_rects.get(id(win))
+            if saved is not None and saved[1].isValid():
+                rects.append(saved[1])
+
+        stale: list[int] = []
+        for key, (win, rect) in self._stealth_child_rects.items():
+            if key in seen_ids:
+                continue
+            try:
+                if getattr(win, "_closed", False):
+                    stale.append(key)
+                    continue
+                if win.isVisible():
+                    geom = QRect(win.geometry())
+                    if geom.isValid():
+                        rects.append(geom)
+                        continue
+            except RuntimeError:
+                stale.append(key)
+                continue
+            if rect.isValid():
+                rects.append(rect)
+        for key in stale:
+            self._stealth_child_rects.pop(key, None)
+        return rects
+
+    def _hide_stealth_windows(self) -> None:
+        """Snapshot self + owned window rects and hide them together for stealth."""
+        if self.isVisible() and self.geometry().isValid():
+            self._stealth_rect = QRect(self.geometry())
+        captured: dict[int, tuple[QWidget, QRect]] = {}
+        for win in self._stealth_owned_windows():
+            try:
+                if getattr(win, "_closed", False):
+                    continue
+                visible = win.isVisible()
+                hidden_by_host = bool(getattr(win, "_hidden_by_host", False))
+                if visible or (self._stealth_awake and hidden_by_host):
+                    geom = QRect(win.geometry())
+                    captured[id(win)] = (win, geom if geom.isValid() else QRect())
+            except RuntimeError:
+                continue
+        for win in getattr(self, "_boss_hidden_children", ()):
+            try:
+                if getattr(win, "_closed", False):
+                    continue
+                if id(win) not in captured:
+                    geom = QRect(win.geometry())
+                    captured[id(win)] = (win, geom if geom.isValid() else QRect())
+            except RuntimeError:
+                continue
+        self._boss_hidden_children.clear()
+        self._stealth_child_rects = captured
+        self.hide()
+        for win, _geom in list(self._stealth_child_rects.values()):
+            try:
+                if win.isVisible():
+                    win.hide()
+            except RuntimeError:
+                pass
+
+    def _restore_stealth_children(self) -> None:
+        """Restore stealth-hidden owned windows without stealing focus."""
+        for win, _geom in list(self._stealth_child_rects.values()):
+            try:
+                if getattr(win, "_closed", False):
+                    continue
+                if hasattr(win, "_hidden_by_host"):
+                    win._hidden_by_host = False
+                if not win.isVisible():
+                    win.show()
+            except RuntimeError:
+                pass
+        self._stealth_child_rects.clear()
+
+    def _hide_boss_children(self) -> None:
+        hidden: list[QWidget] = []
+        seen: set[int] = set()
+        for win, _geom in list(self._stealth_child_rects.values()):
+            try:
+                if not getattr(win, "_closed", False) and id(win) not in seen:
+                    seen.add(id(win))
+                    hidden.append(win)
+                    if win.isVisible():
+                        win.hide()
+            except RuntimeError:
+                continue
+        for win in self._stealth_owned_windows():
+            try:
+                if not getattr(win, "_closed", False) and win.isVisible() and id(win) not in seen:
+                    seen.add(id(win))
+                    hidden.append(win)
+                    win.hide()
+            except RuntimeError:
+                continue
+        self._boss_hidden_children = hidden
+
+    def _restore_boss_children(self) -> None:
+        children = list(self._boss_hidden_children)
+        self._boss_hidden_children.clear()
+        for win in children:
+            try:
+                if getattr(win, "_closed", False):
+                    continue
+                if hasattr(win, "_hidden_by_host"):
+                    win._hidden_by_host = False
+                if not win.isVisible():
+                    win.show()
+            except RuntimeError:
+                continue
+
     def present_window(self) -> None:
         """Bring the window back for the tray icon or a second app instance.
 
@@ -3255,6 +3451,7 @@ class MiniWindow(QWidget):
         # 的唤醒键把窗口再藏起来，用户会觉得"点了显示窗口却自己消失了"。
         if self._stealth_mode:
             self._stealth_mode = False
+            self._restore_stealth_children()
             self._stop_stealth_polling()
             self._update_tray_stealth_indicator(False)
         self.boss_hidden = False
@@ -3262,6 +3459,7 @@ class MiniWindow(QWidget):
             self.showNormal()
         elif not self.isVisible():
             self.show()
+        self._restore_boss_children()
         self.raise_()
         self.activateWindow()
         if self.tray is not None:
@@ -3285,9 +3483,6 @@ class MiniWindow(QWidget):
         # 刻意不经过 _leave_stealth_mode()：它会 show() 一下再 hide()，中间那一帧是白
         # 送的泄露。
         if self._stealth_mode:
-            self._stealth_mode = False
-            self._stop_stealth_polling()
-            self._update_tray_stealth_indicator(False)
             if self.can_hide():
                 self.hide_to_boss()
             else:
@@ -3305,6 +3500,7 @@ class MiniWindow(QWidget):
     def hide_to_boss(self) -> None:
         # 托盘"隐藏窗口"走的是这条路径。目标状态是"藏起来"，所以隐私模式静默退出而
         # 不是走 _leave_stealth_mode()——那会把窗口 show() 出来。
+        self._hide_boss_children()
         if self._stealth_mode:
             self._stealth_mode = False
             self._stop_stealth_polling()
@@ -3324,6 +3520,7 @@ class MiniWindow(QWidget):
         # 又藏起来；显示之前先撤掉待执行的隐身。
         self._cancel_leave_hide()
         self.show()
+        self._restore_boss_children()
         self.raise_()
         self.activateWindow()
         if self.tray is not None:
@@ -3386,7 +3583,7 @@ class MiniWindow(QWidget):
         # 没生效。上膛留给 tick 里"见到一次全部松开"。
         self._wake_armed = False
         self._stealth_awake = False
-        self.hide()
+        self._hide_stealth_windows()
         self._stealth_timer.start()
         if self.tray is not None:
             self.tray.set_hidden_state(True)
@@ -3399,7 +3596,10 @@ class MiniWindow(QWidget):
         回到一般模式，所以这里 raise_() + activateWindow() 是对的。
         """
         self._stealth_mode = False
-        self._stop_stealth_polling()
+        self._wake_armed = False
+        self._stealth_awake = False
+        self._stealth_timer.stop()
+        self._stealth_rect = QRect()
         self._cancel_leave_hide()
         # 顺序照 `_restore_opacity_if_hidden` 的约定：先清账本再刷新不透明度，否则
         # refresh_opacity 的"正在移出隐身"早退会把窗口留在 LEAVE_HIDE_OPACITY 上。
@@ -3408,6 +3608,7 @@ class MiniWindow(QWidget):
             self.showNormal()
         elif not self.isVisible():
             self.show()
+        self._restore_stealth_children()
         self.raise_()
         self.activateWindow()
         self.apply_opacity(self.settings.target_opacity(active=True), animate=False)
@@ -3425,12 +3626,13 @@ class MiniWindow(QWidget):
         self._stealth_awake = False
         self._wake_armed = False
         self._stealth_rect = QRect()
+        self._stealth_child_rects.clear()
 
     def _cursor_in_stealth_rect(self) -> bool:
-        """鼠标在不在"进入隐私模式那一刻的窗口矩形"里。
+        """鼠标在不在进入时记录的矩形（或当前打开/被藏住的附属小窗矩形）里。
 
         窗口 hide() 之后 Qt 收不到 enterEvent，所以鼠标进出只能自己算：全局光标位置
-        和进入时记下的矩形做几何比较。
+        和进入时记下的矩形或当前可见附属窗口矩形做几何比较。
 
         坐标系：QCursor.pos() 是 Qt 的全局**逻辑**坐标（已含 DPI 缩放），顶层窗口的
         geometry() 也是同一套逻辑坐标，两边可以直接比。**不要再乘 device_pixel_ratio()**
@@ -3440,10 +3642,22 @@ class MiniWindow(QWidget):
         边框上多算 1px：光标正好压在右/下边框时 QRect.contains() 返回 False，用户会
         觉得"手明明还在窗口里"。
         """
-        rect = self._stealth_rect
-        if not rect.isValid():
-            return False
-        return rect.adjusted(-1, -1, 1, 1).contains(QCursor.pos())
+        pos = QCursor.pos()
+        for rect in self._stealth_visible_or_saved_rects():
+            if rect.adjusted(-1, -1, 1, 1).contains(pos):
+                return True
+        if self._stealth_awake:
+            try:
+                popup = QApplication.activePopupWidget()
+            except Exception:  # noqa: BLE001
+                popup = None
+            if popup is not None:
+                try:
+                    if popup.isVisible() and QRect(popup.geometry()).adjusted(-1, -1, 1, 1).contains(pos):
+                        return True
+                except RuntimeError:
+                    pass
+        return False
 
     def _stealth_tick(self) -> None:
         """隐私模式的心跳：50ms 一次，决定窗口现在该不该显现。
@@ -3474,9 +3688,10 @@ class MiniWindow(QWidget):
             if not self._stealth_awake or not self.isVisible():
                 self.show()
                 self._stealth_awake = True
+                self._restore_stealth_children()
             return
         if self._stealth_awake and not inside:
-            self.hide()
+            self._hide_stealth_windows()
             self._stealth_awake = False
 
     def _update_tray_stealth_indicator(self, on: bool) -> None:

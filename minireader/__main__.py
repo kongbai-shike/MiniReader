@@ -233,7 +233,15 @@ def main(argv: list[str] | None = None, *, app=None, on_ready=None) -> int:
     # helpful message belongs here rather than in the launcher script.
     try:
         from .hotkeys import make_manager, register_all
-        from .qt import QApplication, QKeySequence, QShortcut, Qt, enable_high_dpi, exec_app
+        from .qt import (
+            QApplication,
+            QKeySequence,
+            QShortcut,
+            Qt,
+            enable_high_dpi,
+            enable_shared_opengl_contexts,
+            exec_app,
+        )
         from .storage import HOTKEY_FIELDS, Library, ProgressStore, Settings
         from .ui.tray import make_tray
         from .ui.window import HOTKEY_LABELS, MiniWindow
@@ -249,6 +257,7 @@ def main(argv: list[str] | None = None, *, app=None, on_ready=None) -> int:
         return 2
 
     enable_high_dpi()
+    enable_shared_opengl_contexts()
     if app is None:
         app = QApplication([sys.argv[0]])
     app.setApplicationName("MiniReader")
