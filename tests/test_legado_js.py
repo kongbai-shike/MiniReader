@@ -9,8 +9,10 @@ and custom-factory tests always run.
 from __future__ import annotations
 
 import ast
+import base64
 import copy
 import hashlib
+import hmac
 import json
 import tempfile
 import unittest
@@ -364,6 +366,219 @@ class LegadoJSHelperTests(unittest.TestCase):
         out = self.run_js("java.getElements('tag.a')", result=html)
         self.assertEqual(out, ['<a href="/1">A</a>', '<a href="/2">B</a>'])
         self.assertEqual(self.run_js("java.getElements('tag.a').length", result=html), 2)
+
+    def test_java_set_content_and_returned_elements_are_serializable(self) -> None:
+        html = '<html><li class="book">A</li><li class="book">B</li></html>'
+        out = self.run_js(
+            "java.setContent(result);"
+            "var items = java.getElement('li.book');"
+            "items.length + '|' + items.first().text()",
+            result=html,
+        )
+        self.assertEqual(out, "2|A")
+        self.assertEqual(
+            self.run_js(
+                "java.setContent('<ul><li class=\"book\">C</li></ul>');"
+                "java.getElement('li.book');"
+            ),
+            ['<li class="book">C</li>'],
+        )
+
+    def test_chapter_json_exposes_legado_bean_methods(self) -> None:
+        self.state.chapter = {
+            "title": "第一章 开端",
+            "url": "https://legado.test/c/1",
+            "index": 2,
+            "bookUrl": "https://legado.test/b/1",
+            "isVip": True,
+            "isVolume": False,
+        }
+        out = self.run_js(
+            "chapter.getTitle() + '|' + chapter.getUrl() + '|' + chapter.getIndex()"
+            " + '|' + chapter.isVip() + '|' + chapter.isVolume()"
+            " + '|' + chapter.isPay() + '|' + chapter.getBookUrl()"
+            " + '|' + JSON.stringify(chapter)"
+        )
+        self.assertEqual(
+            out,
+            "第一章 开端|https://legado.test/c/1|2|true|false|false"
+            "|https://legado.test/b/1|"
+            '{"title":"第一章 开端","url":"https://legado.test/c/1",'
+            '"index":2,"bookUrl":"https://legado.test/b/1"}',
+        )
+
+    def test_nashorn_java_string_methods_and_java_importer(self) -> None:
+        digest = hashlib.md5(b"abc").hexdigest()
+        self.assertEqual(
+            self.run_js(
+                "String(java.md5Encode('abc')) + '|' + java.md5Encode('abc').length()"
+                " + '|' + JSON.stringify(java.md5Encode('abc'))"
+            ),
+            f"{digest}|32|\"{digest}\"",
+        )
+        self.assertEqual(
+            self.run_js("java.md5Encode('abc').getBytes().length"),
+            32,
+        )
+        self.assertEqual(
+            self.run_js(
+                "var imp = new JavaImporter();"
+                "imp.importPackage(Packages.java.lang, Packages.javax.crypto.spec,"
+                " Packages.javax.crypto, Packages.java.util);"
+                "with (imp) { function probe() {"
+                "  var key = SecretKeySpec([1,2,3], 'AES');"
+                "  return typeof SecretKeySpec + '/' + typeof Cipher + '/'"
+                "    + key.getAlgorithm() + '/' + Integer.parseInt('ff', 16);"
+                "} } probe();"
+            ),
+            "function/object/AES/255",
+        )
+        self.assertEqual(
+            self.run_js("String(new Packages.java.lang.String([65,66,67], 'UTF-8'))"),
+            "ABC",
+        )
+
+    def test_nashorn_legacy_aes_decoder_compatibility(self) -> None:
+        """Old book sources ship an AES decoder written for Rhino/Nashorn.
+
+        The decoder relies on Java String methods (``.length()``, ``.getBytes``),
+        ``with (javaImporter)`` closures, Java constructor calls without ``new``
+        and ``Integer.parseInt``.  Reproduce the decoder from the real source
+        family and verify an actual AES/CBC round trip instead of only checking
+        that helper names exist.
+        """
+
+        first = b"0123456789abcdef"
+        last = b"fedcba9876543210"
+        key = hashlib.sha256(first).digest()
+        md5hex = hashlib.md5(last).hexdigest().encode("ascii")
+        iv = bytes((~(a ^ b)) & 0xFF for a, b in zip(md5hex, last))
+        plain = "Nashorn AES 兼容测试".encode("utf-8")
+        pad = 16 - len(plain) % 16
+        aes, *_ = legado_js._crypto_modules()
+        cipher = aes.new(key, aes.MODE_CBC, iv=iv).encrypt(plain + bytes([pad]) * pad)
+        token = base64.b64encode(first + cipher + last).decode("ascii")
+        decoder = """
+            var imp = new JavaImporter();
+            imp.importPackage(Packages.java.lang, Packages.javax.crypto.spec,
+                Packages.javax.crypto, Packages.java.util, Packages.java.io);
+            with (imp) {
+                function decode(str) {
+                    data = java.base64DecodeToByteArray(str);
+                    datas = Arrays.copyOfRange(data, 16, data.length - 16);
+                    k = String(Arrays.copyOfRange(data, 0, 16));
+                    k = java.digestHex(k, 'sha-256');
+                    ks = [];
+                    length = k.length();
+                    i = 0; i2 = 0;
+                    while (i < length) {
+                        i3 = i + 2;
+                        ks[i2] = intToByte(Integer.parseInt(k.substring(i, i3), 16));
+                        i2++; i = i3;
+                    }
+                    i = String(Arrays.copyOfRange(data, data.length - 16, data.length));
+                    v = java.md5Encode(i);
+                    bytes = i.getBytes(); bytes2 = v.getBytes();
+                    ivs = [];
+                    for (i = 0; i < 16; i++) ivs[i] = (bytes2[i] ^ bytes[i]) ^ (-1);
+                    key = SecretKeySpec(ks, 'AES');
+                    iv = IvParameterSpec(ivs);
+                    var cipher = Cipher.getInstance('AES/CBC/PKCS5Padding');
+                    cipher.init(2, key, iv);
+                    return String(cipher.doFinal(datas));
+                }
+            }
+            function intToByte(i) {
+                var b = i & 0xFF;
+                return b >= 128 ? -1 * (128 - b % 128) : b;
+            }
+            decode('__TOKEN__');
+        """.replace("__TOKEN__", token)
+        self.assertEqual(self.run_js(decoder), "Nashorn AES 兼容测试")
+
+    def test_legacy_jsoup_collections_siblings_sorting_and_attributes(self) -> None:
+        html = (
+            '<html><body><ul class="books">'
+            '<li data-order="20"><a href="b" data-id="2">Second</a></li>'
+            '<li data-order="10"><a href="a" data-id="1">First</a></li>'
+            '</ul><p>Intro</p><div class="after">Tail</div></body></html>'
+        )
+        script = r"""
+var list = org.jsoup.Jsoup.parse(result).select('li');
+list.sort(function (a, b) { return +a.attr('data-order') - +b.attr('data-order'); });
+var ordered = list.map(function (el) { return el.select('a').text(); }).join(',');
+var pair = String(list.first().select('a').attributes()[0]);
+var intro = org.jsoup.Jsoup.parse(result).selectFirst('p');
+var sibling = intro.nextElementSibling().text();
+var collected = java.getElements('li').html();
+var firstLink = java.getElements('li a').selectFirst('a').attr('href');
+ordered + '|' + pair + '|' + sibling + '|' + (collected.indexOf('<a') >= 0) + '|' + firstLink;
+"""
+        self.assertEqual(
+            eval_js(script, result=html),
+            'First,Second|href="a"|Tail|true|b',
+        )
+
+    def test_legacy_hmac_connect_chain_and_rhino_string_declarations(self) -> None:
+        expected64 = base64.b64encode(
+            hmac.new(b"secret", b"payload", hashlib.sha256).digest()
+        ).decode("ascii")
+        expected_hex = hmac.new(b"secret", b"payload", hashlib.sha256).hexdigest()
+        self.assertEqual(
+            eval_js(
+                "java.HMacBase64('payload', 'HmacSHA256', 'secret') + '|' +"
+                " java.HMacHex('payload', 'HmacSHA256', 'secret')"
+            ),
+            expected64 + "|" + expected_hex,
+        )
+        chain = eval_js(
+            "var raw = java.connect('https://legado.test/api/text');"
+            "raw.raw().request().url() + '|' + raw.raw().body().string() + '|' + raw",
+            http_client=FakeHttp({"https://legado.test/api/text": "hello api"}),
+        )
+        self.assertEqual(
+            chain, "https://legado.test/api/text|hello api|hello api"
+        )
+        digest = hashlib.md5(b"abc").hexdigest()
+        legacy = (
+            "function f(key, iv) {\n"
+            "    let key = 'override';\n"
+            "    let iv = 'override';\n"
+            "    return key + iv;\n"
+            "}\n"
+            "var source = 'x';\n"
+            "java.md5Encode('abc').slice(8, 24) + '|' +\n"
+            " 'a-b-c'.replaceAll(/-/g, '+') + '|' + f();"
+        )
+        self.assertEqual(
+            eval_js(legacy), digest[8:24] + "|a+b+c|overrideoverride"
+        )
+
+    def test_jsoup_regex_pseudos_and_regex_attribute_selectors(self) -> None:
+        html = (
+            '<div class="wrap">'
+            '<p style="text-align:center">noise</p>'
+            '<p class="keep">Hello <b>World</b></p>'
+            '<a><span>分类</span></a><a><span>其他</span></a>'
+            '<a href="#skip">skip</a><a href="/good">good</a>'
+            '<img alt="cover">'
+            "</div>"
+        )
+        script = r"""
+var r = org.jsoup.Jsoup.parse(result);
+var styled = r.select('p[style~=(?i)text-align:center|color:red]');
+var longText = r.select('p:matches([\\s\\S]{5,})');
+var own = r.select('a:has(>:last-child:matchesOwn(^分类$))');
+var negated = r.select('p:not(:matchesOwn(^noise$))');
+var leftovers = r.select('[data-mr-regex-0-b7e4]');
+var emptyCompare = r.select('img[alt*=]');
+var notHash = r.select('a:not([href~=^#])');
+book.setReverseToc(true);
+styled.size() + '|' + longText.size() + '|' + own.text() + '|' +
+    negated.attr('class') + '|' + leftovers.size() + '|' +
+    emptyCompare.size() + '|' + book.reverseToc + '|' + notHash.size();
+"""
+        self.assertEqual(eval_js(script, result=html), "1|2|分类|keep|0|1|true|3")
 
 
 @unittest.skipUnless(HAS_RUNTIME, "py_mini_racer / V8 is not installed in this environment")

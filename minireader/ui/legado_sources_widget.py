@@ -365,6 +365,14 @@ class LegadoSourcesWidget(QWidget):
 
         validate_row = QHBoxLayout()
         validate_row.setSpacing(6)
+        validate_row.addWidget(QLabel("校验关键词"))
+        self.batch_test_keyword_input = QLineEdit()
+        self.batch_test_keyword_input.setObjectName("LegadoBatchTestKeywordInput")
+        self.batch_test_keyword_input.setPlaceholderText(
+            "批量关键词（留空用源自带或“测试”，推荐：我）"
+        )
+        self.batch_test_keyword_input.setClearButtonEnabled(True)
+        validate_row.addWidget(self.batch_test_keyword_input, 1)
         self.batch_test_btn = self._button("校验所选", name="LegadoBatchTestButton")
         self.batch_test_btn.clicked.connect(self._on_batch_test_clicked)
         self.stop_batch_test_btn = self._button("停止校验", name="LegadoStopBatchTestButton")
@@ -1420,7 +1428,7 @@ class LegadoSourcesWidget(QWidget):
             self._set_status("请先勾选要校验的书源。", error=True)
             return ""
         kw = (
-            self.test_keyword_input.text().strip()
+            self.batch_test_keyword_input.text().strip()
             if keyword is None
             else str(keyword or "").strip()
         )

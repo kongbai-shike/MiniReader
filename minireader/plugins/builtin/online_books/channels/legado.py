@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import threading
 import time
 from collections.abc import Mapping
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, as_completed, wait
@@ -24,6 +25,7 @@ from ..legado_rules import (
     legado_search,
     legado_toc,
 )
+from ..legado_js import build_js_state
 from ..legado_store import JS_UNSUPPORTED_REASON, LegadoSourceRecord, LegadoSourceStore
 from ..models import OnlineBookMeta, OnlineChapter
 
@@ -31,6 +33,13 @@ logger = logging.getLogger(__name__)
 
 LEGADO_CHANNEL_ID = "legado"
 EMPTY_SOURCES_MESSAGE = "尚未启用任何 Legado 书源，请在书源管理中导入并启用"
+
+
+def _author_match_key(value: Any) -> str:
+    text = str(value or "").strip().casefold()
+    text = text.removeprefix("作者:")
+    text = text.removeprefix("作者：")
+    return "".join(text.split())
 
 
 def build_legado_manifest() -> ChannelManifest:
@@ -78,6 +87,116 @@ class LegadoChannelAdapter(ChannelAdapter):
         self.max_workers = max(1, int(max_workers or 1))
         self.max_sources = max(1, int(max_sources or 1))
         self.max_pages = max(1, int(max_pages or 1))
+        # Legado evaluates every rule stage inside one long-lived JS runtime per
+        # source.  Rules communicate through ``java.put`` / ``java.get`` and
+        # ``source.setVariable`` (for example book-info stores a chapter page
+        # that the TOC script reads back), so keep that state across calls.
+        self._js_states: dict[str, Any] = {}
+        self._js_states_lock = threading.Lock()
+        self._clients: dict[str, Any] = {}
+        self._clients_lock = threading.Lock()
+        self._rate_lock = threading.Lock()
+        self._rate_next: dict[str, float] = {}
+
+    def _source_client(self, record: LegadoSourceRecord) -> Any:
+        """Each source gets its own cookie jar and transport settings."""
+        if not isinstance(self.http_client, HttpClient):
+            return self.http_client
+        with self._clients_lock:
+            client = self._clients.get(record.source_id)
+            if client is None:
+                client = self.http_client.fork(record.source_id)
+                self._clients[record.source_id] = client
+            return client
+
+    def _rate_for_record(self, record: LegadoSourceRecord) -> float:
+        raw = record.raw if isinstance(record.raw, Mapping) else {}
+        text = str(raw.get("concurrentRate") or "").strip().lower()
+        if not text or text in ("0", "0/0", "0/0ms"):
+            return 0.0
+        try:
+            if "/" in text:
+                count_text, window_text = text.split("/", 1)
+                count = float(count_text)
+                window_text = window_text.strip()
+                if window_text.endswith(("ms", "毫秒")):
+                    unit_ms = True
+                elif window_text.endswith(("s", "秒")):
+                    unit_ms = False
+                else:
+                    # Legado's count/window form uses milliseconds by default
+                    # (``1/1000`` means one request per second).
+                    unit_ms = True
+                number_text = "".join(
+                    ch for ch in window_text if ch.isdigit() or ch == "."
+                )
+                number = float(number_text or "1")
+                window_ms = number if unit_ms else number * 1000.0
+                if count <= 0 or window_ms <= 0:
+                    return 0.0
+                return window_ms / count
+            if text.endswith(("ms", "毫秒")):
+                tail = text[:-2]
+                return float(
+                    "".join(ch for ch in tail if ch.isdigit() or ch == ".") or "1"
+                )
+            if text.endswith(("s", "秒")):
+                tail = text[:-1]
+                return (
+                    float("".join(ch for ch in tail if ch.isdigit() or ch == ".") or "1")
+                    * 1000.0
+                )
+            return float(text)
+        except (TypeError, ValueError, ZeroDivisionError):
+            return 0.0
+
+    def _acquire_rate(self, record: LegadoSourceRecord) -> None:
+        """Lightweight per-source spacing without serialising different hosts."""
+        interval_ms = min(self._rate_for_record(record), 2000.0)
+        if interval_ms <= 0:
+            return
+        sid = record.source_id
+        with self._rate_lock:
+            now = time.monotonic()
+            due = max(now, self._rate_next.get(sid, now))
+            self._rate_next[sid] = due + interval_ms / 1000.0
+        wait = min(max(0.0, due - now), 2.0)
+        if wait > 0:
+            time.sleep(wait)
+
+    def _runtime_js_state(self, record: LegadoSourceRecord) -> Any:
+        with self._js_states_lock:
+            state = self._js_states.get(record.source_id)
+            if state is None:
+                state = build_js_state(record.raw)
+                self._js_states[record.source_id] = state
+            client = self._source_client(record)
+            raw = record.raw if isinstance(record.raw, Mapping) else {}
+            if hasattr(client, "get_cookies_for_url"):
+                state.cookie_get = client.get_cookies_for_url
+                state.cookie_sink = client.set_cookie
+                remove = getattr(client, "remove_cookies", None)
+                state.cookie_remove = remove
+
+                def cookie_replace(
+                    url: str, value: str, _client: Any = client, _remove: Any = remove
+                ) -> None:
+                    if callable(_remove):
+                        _remove(url)
+                    _client.set_cookie(url, value)
+
+                state.cookie_replace = cookie_replace
+                base = str(raw.get("bookSourceUrl") or "").strip()
+                if base:
+                    existing = client.get_cookies_for_url(base)
+                    if existing:
+                        state.cookies[base] = existing
+            else:
+                state.cookie_get = None
+                state.cookie_sink = None
+                state.cookie_remove = None
+                state.cookie_replace = None
+            return state
 
     # ----------------------------------------------------------- discovery
     def _enabled_records(self) -> list[LegadoSourceRecord]:
@@ -86,13 +205,43 @@ class LegadoChannelAdapter(ChannelAdapter):
         )[: self.max_sources]
 
     def _search_one(
-        self, record: LegadoSourceRecord, query: str, *, page: int, persist: bool = True
+        self,
+        record: LegadoSourceRecord,
+        query: str,
+        *,
+        page: int,
+        persist: bool = True,
+        by: str = "title",
     ) -> list[OnlineBookMeta]:
-        results = legado_search(record.raw, query, self.http_client, page=page)
+        self._acquire_rate(record)
+        results = legado_search(
+            record.raw,
+            query,
+            self._source_client(record),
+            page=page,
+            js_state=self._runtime_js_state(record),
+        )
         metas: list[OnlineBookMeta] = []
         for meta, book_url in results:
             remote_id = f"{record.source_id}|{book_url}"
             metas.append(replace(meta, channel_id=LEGADO_CHANNEL_ID, remote_id=remote_id))
+        if str(by or "title").lower() == "author":
+            wanted = _author_match_key(query)
+            with_author = [meta for meta in metas if _author_match_key(meta.author)]
+            if metas and not with_author:
+                logger.info(
+                    "Legado 书源 %s 未返回作者字段，无法确认按作者检索结果",
+                    record.name,
+                )
+            metas = [
+                meta
+                for meta in with_author
+                if wanted
+                and (
+                    wanted in _author_match_key(meta.author)
+                    or _author_match_key(meta.author) in wanted
+                )
+            ]
         if persist:
             self.store.mark_checked(record.source_id, error="")
         return metas
@@ -109,13 +258,13 @@ class LegadoChannelAdapter(ChannelAdapter):
         if workers <= 1:
             for record in records:
                 try:
-                    aggregated.extend(self._search_one(record, query, page=page))
+                    aggregated.extend(self._search_one(record, query, page=page, by=by))
                 except Exception as exc:  # noqa: BLE001 - isolate each source
                     self.store.mark_checked(record.source_id, error=_error_text(exc))
             return aggregated
         with ThreadPoolExecutor(max_workers=workers) as pool:
             futures = {
-                pool.submit(self._search_one, record, query, page=page): record
+                pool.submit(self._search_one, record, query, page=page, by=by): record
                 for record in records
             }
             for future in as_completed(futures):
@@ -143,7 +292,11 @@ class LegadoChannelAdapter(ChannelAdapter):
     def _do_get_book_detail(self, remote_id: str) -> OnlineBookMeta:
         record, book_url = self._resolve_remote(remote_id)
         try:
-            meta, _toc_url = legado_book_info(record.raw, book_url, self.http_client)
+            self._acquire_rate(record)
+            state = self._runtime_js_state(record)
+            meta, _toc_url = legado_book_info(
+                record.raw, book_url, self._source_client(record), js_state=state
+            )
             meta = replace(meta, channel_id=LEGADO_CHANNEL_ID, remote_id=str(remote_id))
             self.store.mark_checked(record.source_id, error="")
             return meta
@@ -154,9 +307,17 @@ class LegadoChannelAdapter(ChannelAdapter):
     def _do_get_chapters(self, remote_id: str) -> list[OnlineChapter]:
         record, book_url = self._resolve_remote(remote_id)
         try:
-            _meta, toc_url = legado_book_info(record.raw, book_url, self.http_client)
+            self._acquire_rate(record)
+            state = self._runtime_js_state(record)
+            _meta, toc_url = legado_book_info(
+                record.raw, book_url, self._source_client(record), js_state=state
+            )
             chapters = legado_toc(
-                record.raw, toc_url, self.http_client, max_pages=self.max_pages
+                record.raw,
+                toc_url,
+                self._source_client(record),
+                max_pages=self.max_pages,
+                js_state=state,
             )
             self.store.mark_checked(record.source_id, error="")
             return chapters
@@ -165,10 +326,21 @@ class LegadoChannelAdapter(ChannelAdapter):
             raise
 
     def _do_get_chapter_content(self, remote_id: str, chapter_id: str) -> str:
-        record, _book_url = self._resolve_remote(remote_id)
+        record, book_url = self._resolve_remote(remote_id)
         try:
+            self._acquire_rate(record)
+            state = self._runtime_js_state(record)
+            raw = record.raw if isinstance(record.raw, Mapping) else {}
+            if isinstance(getattr(state, "book", None), dict):
+                state.book.setdefault("bookUrl", str(book_url or ""))
+                state.book.setdefault("origin", str(getattr(state, "source_key", "") or ""))
+                state.book.setdefault("originName", str(raw.get("bookSourceName") or ""))
             content = legado_content(
-                record.raw, chapter_id, self.http_client, max_pages=self.max_pages
+                record.raw,
+                chapter_id,
+                self._source_client(record),
+                max_pages=self.max_pages,
+                js_state=state,
             )
             self.store.mark_checked(record.source_id, error="")
             return content
@@ -244,17 +416,25 @@ class LegadoChannelAdapter(ChannelAdapter):
             first = metas[0]
             encoded = first.remote_id
             _rec, book_url = self._resolve_remote_for_test(record, encoded)
-            meta, toc_url = legado_book_info(record.raw, book_url, self.http_client)
+            state = self._runtime_js_state(record)
+            meta, toc_url = legado_book_info(
+                record.raw, book_url, self._source_client(record), js_state=state
+            )
             chapters = legado_toc(
-                record.raw, toc_url, self.http_client, max_pages=self.max_pages
+                record.raw,
+                toc_url,
+                self._source_client(record),
+                max_pages=self.max_pages,
+                js_state=state,
             )
             if not chapters:
                 raise ChannelError("目录为空", "empty_toc", LEGADO_CHANNEL_ID)
             content = legado_content(
                 record.raw,
                 chapters[0].chapter_id,
-                self.http_client,
+                self._source_client(record),
                 max_pages=self.max_pages,
+                js_state=state,
             )
             if not content.strip():
                 raise ChannelError("正文为空", "empty_content", LEGADO_CHANNEL_ID)

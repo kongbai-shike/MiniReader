@@ -130,7 +130,7 @@ EXCLUDES = [
     "pure_eval", "jedi", "parso",
     "matplotlib", "matplotlib_inline", "mpl_toolkits", "contourpy", "numpy",
     "PIL", "pygments",
-    "requests", "urllib3", "certifi", "cryptography", "cffi", "Crypto",
+    "requests", "urllib3", "certifi", "cryptography", "cffi",
     "jsonschema", "jsonschema_specifications", "referencing", "rfc3987_syntax",
     "chardet",
     "yaml", "lark", "rich", "tzdata", "arrow", "orjson", "dateutil", "trio",
@@ -303,6 +303,21 @@ if importlib.util.find_spec("py_mini_racer") is not None:
     _HIDDENIMPORTS.append("py_mini_racer")
     _BINARIES.extend(collect_dynamic_libs("py_mini_racer"))
     _DATAS.extend(collect_data_files("py_mini_racer"))
+
+# Optional Legado compatibility dependencies.  Each is collected only when
+# installed so minimal builds remain possible.  zhconv ships a large runtime
+# dictionary; its data file must live beside the module in the frozen app.
+from PyInstaller.utils.hooks import collect_data_files, collect_dynamic_libs
+
+for _optional_name in ("Crypto", "brotli", "zstandard", "charset_normalizer"):
+    if importlib.util.find_spec(_optional_name) is not None:
+        _HIDDENIMPORTS.append(_optional_name)
+        _DATAS.extend(collect_data_files(_optional_name))
+if importlib.util.find_spec("Crypto") is not None:
+    _BINARIES.extend(collect_dynamic_libs("Crypto"))
+if importlib.util.find_spec("zhconv") is not None:
+    _HIDDENIMPORTS.append("zhconv")
+    _DATAS.extend(collect_data_files("zhconv", include_py_files=True))
 if USE_PYSIDE6 and importlib.util.find_spec("PySide6.QtWebEngineWidgets") is not None:
     _HIDDENIMPORTS.extend([
         "PySide6.QtWebEngineWidgets",

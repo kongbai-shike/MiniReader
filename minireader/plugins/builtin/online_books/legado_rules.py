@@ -18,6 +18,7 @@ missing those rules fail with a clear ``unsupported_js`` error.
 from __future__ import annotations
 
 import copy
+import ast
 import json
 import re
 import urllib.parse
@@ -30,16 +31,38 @@ from . import legado_js as _legado_js
 
 try:  # BeautifulSoup is available in the bundled environment; keep a clear error otherwise.
     from bs4 import BeautifulSoup, NavigableString, Tag
+    from bs4.formatter import HTMLFormatter as _HTMLFormatter
 except Exception:  # pragma: no cover - graceful alternative
     BeautifulSoup = None  # type: ignore[assignment]
     NavigableString = ()  # type: ignore[assignment]
     Tag = ()  # type: ignore[assignment]
+    _HTMLFormatter = object  # type: ignore[assignment]
+
+
+class _LegadoHtmlFormatter(_HTMLFormatter):  # type: ignore[misc, valid-type]
+    """Serialize attributes in source order like Jsoup instead of sorting."""
+
+    def attributes(self, tag: Any) -> Any:
+        if tag.attrs is None:
+            return []
+        return [
+            (key, None if self.empty_attributes_are_booleans and value == "" else value)
+            for key, value in tag.attrs.items()
+        ]
+
+
+_LEGADO_HTML_FORMATTER = _LegadoHtmlFormatter() if BeautifulSoup is not None else None
+try:
+    import soupsieve as _soupsieve
+except Exception:  # pragma: no cover - optional dependency
+    _soupsieve = None  # type: ignore[assignment]
 
 _JS_RE = re.compile(r"@js\s*:|<js(?:\s|>)", re.IGNORECASE)
 _JS_TAG_RE = re.compile(r"<js(?:\s[^>]*)?>(.*?)</js\s*>", re.IGNORECASE | re.DOTALL)
 _JS_OPEN_RE = re.compile(r"<js(?:\s[^>]*)?>", re.IGNORECASE)
 _INLINE_TEMPLATE_RE = re.compile(r"\{\{\s*([^{}]+?)\s*\}\}")
 _INLINE_JS_CHAIN_RE = re.compile(r"^(.*?)\{\{\s*([^{}]+?)\s*\}\}$", re.DOTALL)
+_INLINE_RULE_RE = re.compile(r"^\s*@@\s*(.+?)\s*$", re.DOTALL)
 _SIMPLE_TEMPLATE_NAMES = frozenset({"key", "page", "page-1"})
 _RULE_FIELDS = (
     "searchUrl", "ruleSearch", "ruleBookInfo", "ruleToc", "ruleContent",
@@ -58,10 +81,48 @@ def eval_js(script: str, **kwargs: Any) -> Any:
 
 
 def _inline_template_has_js(text: str) -> bool:
-    return any(
-        match.group(1).strip() not in _SIMPLE_TEMPLATE_NAMES
-        for match in _INLINE_TEMPLATE_RE.finditer(str(text or ""))
-    )
+    for match in _INLINE_TEMPLATE_RE.finditer(str(text or "")):
+        expression = match.group(1).strip()
+        if expression in _SIMPLE_TEMPLATE_NAMES:
+            continue
+        if expression.startswith(("@@", "$")):
+            continue
+        if expression.startswith("@") and not expression.lower().startswith("@js"):
+            # Legacy inline rule shorthand: {{@selector@attr##regex}}.
+            continue
+        return True
+    return False
+
+
+def _inline_template_has_rule(text: str) -> bool:
+    for match in _INLINE_TEMPLATE_RE.finditer(str(text or "")):
+        expression = match.group(1).strip()
+        if expression.startswith(("@@", "$")):
+            return True
+        if expression.startswith("@") and not expression.lower().startswith("@js"):
+            return True
+    return False
+
+
+def _inline_template_rule_only(text: str) -> bool:
+    """True when *text* consists of ``{{@@rule}}`` templates (+ optional cleanup)."""
+    if not _inline_template_has_rule(text):
+        return False
+    rest = _INLINE_TEMPLATE_RE.sub("", str(text or "")).strip()
+    return not rest or rest.startswith("##")
+
+
+def _inline_template_attached_to_rule(text: str) -> bool:
+    """True for value-rule chains such as ``class.kind@text@{{ ... }}``.
+
+    Those templates receive the preceding rule's value as ``result`` and must
+    go through the rule evaluator instead of being rendered as literal URL /
+    text templates with an empty ``result``.
+    """
+    for match in _INLINE_TEMPLATE_RE.finditer(str(text or "")):
+        if str(text or "")[: match.start()].rstrip().endswith("@"):
+            return True
+    return False
 
 
 def _inline_js_chain_parts(core: str) -> tuple[str, str] | None:
@@ -97,6 +158,56 @@ def _js_state_for(
     return _legado_js.build_js_state(source, js_state)
 
 
+def _prepare_book_context(
+    state: Any,
+    source: Mapping[str, Any],
+    *,
+    book_url: str = "",
+    title: str = "",
+    author: str = "",
+) -> None:
+    """Publish the current Legado ``book`` bean for JS rule scripts."""
+    if state is None:
+        return
+    context = getattr(state, "book", None)
+    if not isinstance(context, dict):
+        context = {}
+        state.book = context
+    if book_url:
+        context["bookUrl"] = str(book_url)
+    if title:
+        context["title"] = str(title)
+    if author:
+        context["author"] = str(author)
+    context.setdefault("title", "")
+    context.setdefault("author", "")
+    context.setdefault("name", context.get("title") or "")
+    context.setdefault(
+        "origin",
+        str(getattr(state, "source_key", "") or source.get("bookSourceUrl") or ""),
+    )
+    context.setdefault("originName", str(source.get("bookSourceName") or ""))
+    if context.get("name") != context.get("title"):
+        context["name"] = context.get("title") or context.get("name") or ""
+
+
+def _prepare_chapter_context(state: Any, chapter_url: str, book_url: str = "") -> None:
+    """Publish the chapter bean for JS rules (title/index from cached TOC)."""
+    if state is None:
+        return
+    mapping = getattr(state, "chapter_map", None)
+    mapped = mapping.get(str(chapter_url)) if isinstance(mapping, dict) else None
+    if isinstance(mapped, dict):
+        chapter = dict(mapped)
+    else:
+        chapter = {"url": str(chapter_url), "title": "", "index": 0}
+    chapter.setdefault("url", str(chapter_url))
+    if book_url:
+        chapter.setdefault("bookUrl", str(book_url))
+    state.chapter = chapter
+
+
+
 def _js_call(
     script: str,
     *,
@@ -107,6 +218,7 @@ def _js_call(
     http_client: Any,
     key: str = "",
     page: int = 1,
+    src: str = "",
 ) -> Any:
     _ensure_js_runtime()
     return eval_js(
@@ -115,6 +227,7 @@ def _js_call(
         base_url=base_url,
         key=str(key or ""),
         page=int(page),
+        src=src,
         source=source,
         state=js_state,
         http_client=http_client,
@@ -130,6 +243,20 @@ def _js_value_text(value: Any) -> str:
         return "\n".join(part for part in (_js_value_text(item) for item in value) if part)
     if isinstance(value, Mapping):
         return json.dumps(value, ensure_ascii=False)
+    return _html_outer(value)
+
+
+def _html_outer(value: Any) -> str:
+    """Stringify a parsed node with Jsoup-style source attribute order."""
+    if (
+        BeautifulSoup is not None
+        and _LEGADO_HTML_FORMATTER is not None
+        and isinstance(value, Tag)
+    ):
+        try:
+            return value.decode(formatter=_LEGADO_HTML_FORMATTER)
+        except Exception:
+            pass
     return str(value)
 
 
@@ -139,6 +266,339 @@ def _js_value_values(value: Any) -> list[Any]:
     if isinstance(value, (list, tuple)):
         return list(value)
     return [value]
+
+
+def _parse_js_collection_item(value: Any) -> Any:
+    """Decode JSON-object strings returned in JS arrays.
+
+    Legado source scripts frequently build chapter lists as
+    ``arr.push(JSON.stringify({name: ..., url: ...}))``; downstream JSONPath
+    field rules then address each array entry as an object.
+    """
+    if isinstance(value, str):
+        text = value.strip()
+        if len(text) >= 2 and text[0] in "[{" and text[-1] in "]}":
+            try:
+                return json.loads(text)
+            except (ValueError, TypeError):
+                pass
+    return value
+
+
+_AT_PUT_RE = re.compile(r"@put\s*:\s*", re.IGNORECASE)
+_AT_GET_RE = re.compile(r"@get\s*:\s*", re.IGNORECASE)
+
+
+def _rule_variables(state: Any) -> dict[str, list[str]]:
+    """Variable table shared by ``@put`` / ``@get`` for one request."""
+    if state is None:
+        return {}
+    table = getattr(state, "rule_vars", None)
+    if not isinstance(table, dict):
+        table = {}
+        try:
+            setattr(state, "rule_vars", table)
+        except Exception:  # noqa: BLE001
+            return {}
+    return table
+
+
+def _first_explicit_js(text: str) -> int:
+    """Index of the first JS marker outside ``{{...}}`` placeholders."""
+    spans = [(m.start(), m.end()) for m in _INLINE_TEMPLATE_RE.finditer(text)]
+    best = len(text)
+    for match in _JS_RE.finditer(text):
+        if any(start <= match.start() < end for start, end in spans):
+            continue
+        best = min(best, match.start())
+        break
+    return best
+
+
+def _inside_inline_template(text: str, position: int) -> bool:
+    return any(
+        match.start() < position < match.end()
+        for match in _INLINE_TEMPLATE_RE.finditer(text)
+    )
+
+
+def _read_balanced_braces(text: str, start: int) -> tuple[str, int] | None:
+    """Return ``(inner, end_exclusive)`` for a balanced ``{...}`` block."""
+    if start >= len(text) or text[start] != "{":
+        return None
+    depth = 0
+    quote = ""
+    escaped = False
+    for index in range(start, len(text)):
+        ch = text[index]
+        if quote:
+            if escaped:
+                escaped = False
+            elif ch == "\\":
+                escaped = True
+            elif ch == quote:
+                quote = ""
+            continue
+        if ch in ("'", '"', "`"):
+            quote = ch
+        elif ch == "{":
+            depth += 1
+        elif ch == "}":
+            depth -= 1
+            if depth == 0:
+                return text[start + 1 : index], index + 1
+    return None
+
+
+def _split_top_level(text: str, separator: str) -> list[str]:
+    """Split on *separator* outside quotes and bracket nesting."""
+    parts: list[str] = []
+    start = 0
+    depth = 0
+    quote = ""
+    escaped = False
+    for index, ch in enumerate(text):
+        if quote:
+            if escaped:
+                escaped = False
+            elif ch == "\\":
+                escaped = True
+            elif ch == quote:
+                quote = ""
+            continue
+        if ch in ("'", '"', "`"):
+            quote = ch
+        elif ch in "([{":
+            depth += 1
+        elif ch in ")]}":
+            depth = max(0, depth - 1)
+        elif ch == separator and depth == 0:
+            parts.append(text[start:index])
+            start = index + 1
+    parts.append(text[start:])
+    return parts
+
+
+def _top_level_colon(text: str) -> int:
+    depth = 0
+    quote = ""
+    escaped = False
+    for index, ch in enumerate(text):
+        if quote:
+            if escaped:
+                escaped = False
+            elif ch == "\\":
+                escaped = True
+            elif ch == quote:
+                quote = ""
+            continue
+        if ch in ("'", '"', "`"):
+            quote = ch
+        elif ch in "([{":
+            depth += 1
+        elif ch in ")]}":
+            depth = max(0, depth - 1)
+        elif ch == ":" and depth == 0:
+            return index
+    return -1
+
+
+def _unquote_directive(text: str) -> str:
+    raw = text.strip()
+    if len(raw) >= 2 and raw[0] == raw[-1] and raw[0] in ("'", '"'):
+        try:
+            value = json.loads(raw) if raw[0] == '"' else ast.literal_eval(raw)
+            if isinstance(value, str):
+                return value
+        except (ValueError, SyntaxError):
+            return raw[1:-1]
+    return raw
+
+
+def _parse_put_entries(body: str) -> list[tuple[str, str]]:
+    entries: list[tuple[str, str]] = []
+    for part in _split_top_level(body, ","):
+        part = part.strip()
+        if not part:
+            continue
+        colon = _top_level_colon(part)
+        if colon < 0:
+            continue
+        key_raw = part[:colon].strip()
+        value_raw = part[colon + 1 :].strip()
+        if not key_raw:
+            continue
+        key = _unquote_directive(key_raw)
+        entries.append((key, _unquote_directive(value_raw)))
+    return entries
+
+
+def _parse_get_keys(body: str) -> list[str]:
+    keys: list[str] = []
+    for part in re.split(r"[,:\s]+", body.strip()):
+        part = part.strip().strip("'\"")
+        if part and part not in keys:
+            keys.append(part)
+    return keys
+
+
+def _process_put_directives(
+    rule: str,
+    root: Any,
+    *,
+    base_url: str,
+    source: Mapping[str, Any] | None,
+    js_state: Any,
+    http_client: Any,
+    key: str = "",
+    page: int = 1,
+) -> str:
+    """Evaluate and strip ``@put:{...}`` directives outside JS/template code."""
+    text = str(rule or "")
+    if "@put" not in text.lower():
+        return text
+    variables = _rule_variables(js_state)
+    js_start = _first_explicit_js(text)
+    out: list[str] = []
+    cursor = 0
+    pos = 0
+    while True:
+        match = _AT_PUT_RE.search(text, pos)
+        if match is None or match.start() >= js_start:
+            break
+        if _inside_inline_template(text, match.start()):
+            pos = match.end()
+            continue
+        body_start = match.end()
+        if body_start < len(text) and text[body_start] == "{":
+            parsed = _read_balanced_braces(text, body_start)
+            if parsed is None:
+                pos = match.end()
+                continue
+            body, end = parsed
+        else:
+            token = re.match(r"[^\s@]+", text[body_start:])
+            if token is None:
+                pos = match.end()
+                continue
+            body, end = token.group(0), body_start + token.end()
+        for var_name, value_rule in _parse_put_entries(body):
+            value = ""
+            if value_rule.strip():
+                value = extract_text(
+                    root,
+                    value_rule,
+                    base_url=base_url,
+                    source=source,
+                    js_state=js_state,
+                    http_client=http_client,
+                    key=key,
+                    page=page,
+                )
+            variables[var_name] = [value]
+        out.append(text[cursor : match.start()])
+        cursor = end
+        pos = end
+    if cursor == 0:
+        return text
+    out.append(text[cursor:])
+    return "".join(out)
+
+
+def _substitute_get_values(text: str, js_state: Any) -> str:
+    """Replace embedded ``@get:{name}`` placeholders with saved text."""
+    if "@get" not in str(text or "").lower():
+        return str(text or "")
+    variables = _rule_variables(js_state)
+    js_start = _first_explicit_js(text)
+    out: list[str] = []
+    cursor = 0
+    pos = 0
+    while True:
+        match = _AT_GET_RE.search(text, pos)
+        if match is None or match.start() >= js_start:
+            break
+        if _inside_inline_template(text, match.start()):
+            pos = match.end()
+            continue
+        body_start = match.end()
+        if body_start < len(text) and text[body_start] == "{":
+            parsed = _read_balanced_braces(text, body_start)
+            if parsed is None:
+                pos = match.end()
+                continue
+            body, end = parsed
+        else:
+            token = re.match(r"[^\s@,;]+", text[body_start:])
+            if token is None:
+                pos = match.end()
+                continue
+            body, end = token.group(0), body_start + token.end()
+        values: list[str] = []
+        for var_name in _parse_get_keys(body):
+            values.extend(str(item) for item in variables.get(var_name, []))
+        out.append(text[cursor : match.start()])
+        out.append("\n".join(item for item in values if item))
+        cursor = end
+        pos = end
+    if cursor == 0:
+        return text
+    out.append(text[cursor:])
+    return "".join(out)
+
+
+def _process_get_directives(
+    rule: str,
+    *,
+    js_state: Any,
+) -> tuple[str, list[str] | None]:
+    """Expand ``@get`` and return direct values when the rule is only a get."""
+    text = str(rule or "")
+    if "@get" not in text.lower():
+        return text, None
+    variables = _rule_variables(js_state)
+    js_start = _first_explicit_js(text)
+    head, tail = text[:js_start], text[js_start:]
+    spans: list[tuple[re.Match[str], str, int]] = []
+    pos = 0
+    while True:
+        match = _AT_GET_RE.search(head, pos)
+        if match is None:
+            break
+        if _inside_inline_template(head, match.start()):
+            pos = match.end()
+            continue
+        body_start = match.end()
+        if body_start < len(head) and head[body_start] == "{":
+            parsed = _read_balanced_braces(head, body_start)
+            if parsed is None:
+                pos = match.end()
+                continue
+            body, end = parsed
+        else:
+            token = re.match(r"[^\s@,;]+", head[body_start:])
+            if token is None:
+                pos = match.end()
+                continue
+            body, end = token.group(0), body_start + token.end()
+        spans.append((match, body, end))
+        pos = end
+    if not spans:
+        return text, None
+    remainder = head
+    for match, _body, end in reversed(spans):
+        remainder = remainder[: match.start()] + remainder[end:]
+    pure_single = len(spans) == 1 and not remainder.strip() and not tail
+    if pure_single:
+        _match, body, _end = spans[0]
+        values: list[str] = []
+        for var_name in _parse_get_keys(body):
+            values.extend(str(item) for item in variables.get(var_name, []))
+        return "", values
+    substituted = _substitute_get_values(head, js_state) + tail
+    if not tail and ("@js" not in substituted.lower()) and ("<js" not in substituted.lower()):
+        return "", [substituted]
+    return substituted, None
 
 
 def _fallback_precedes_js(rule: str) -> bool:
@@ -207,6 +667,7 @@ class RequestSpec:
     body: str | None = None
     headers: dict[str, str] = field(default_factory=dict)
     charset: str = ""
+    follow_redirects: bool = True
 
     def as_dict(self) -> dict[str, Any]:
         return {
@@ -215,23 +676,126 @@ class RequestSpec:
             "body": self.body,
             "headers": dict(self.headers),
             "charset": self.charset,
+            "follow_redirects": self.follow_redirects,
         }
 
 
 def _split_template_options(template: str) -> tuple[str, dict[str, Any]]:
-    """Split ``url,{"method":...}`` safely (JSON options must parse)."""
+    """Split ``url,{"method":...}`` safely.
+
+    Legado sources write options either as JSON or as a JavaScript-style
+    object literal (single quotes / unquoted keys).  Only a comma at the top
+    level whose object *ends the template* is an option separator.  A comma
+    inside ``buildRequestUrl(1203, {...})`` or ``java.get(url, {})`` belongs
+    to JavaScript and must never truncate a script.  A malformed trailing
+    options object is ignored instead of being sent as part of the URL.
+    """
     text = template.strip()
-    positions = [m.start() for m in re.finditer(r",\s*\{", text)]
-    for pos in positions:
-        comma = text.find(",", pos)
-        option_text = text[comma + 1 :].strip()
-        try:
-            options = json.loads(option_text)
-        except Exception:
+    quote = ""
+    escaped = False
+    round_depth = square_depth = curly_depth = 0
+    for comma, char in enumerate(text):
+        if quote:
+            if escaped:
+                escaped = False
+            elif char == "\\":
+                escaped = True
+            elif char == quote:
+                quote = ""
             continue
+        if char in ("'", '"', "`"):
+            quote = char
+            continue
+        if char == "(":
+            round_depth += 1
+            continue
+        if char == ")":
+            round_depth = max(0, round_depth - 1)
+            continue
+        if char == "[":
+            square_depth += 1
+            continue
+        if char == "]":
+            square_depth = max(0, square_depth - 1)
+            continue
+        if char == "{":
+            curly_depth += 1
+            continue
+        if char == "}":
+            curly_depth = max(0, curly_depth - 1)
+            continue
+        if char != "," or round_depth or square_depth or curly_depth:
+            continue
+        rest = text[comma + 1 :].lstrip()
+        if not rest.startswith("{"):
+            continue
+        start = len(text) - len(rest)
+        depth = 0
+        inner_quote = ""
+        inner_escaped = False
+        end = -1
+        for pos in range(start, len(text)):
+            current = text[pos]
+            if inner_quote:
+                if inner_escaped:
+                    inner_escaped = False
+                elif current == "\\":
+                    inner_escaped = True
+                elif current == inner_quote:
+                    inner_quote = ""
+                continue
+            if current in ("'", '"'):
+                inner_quote = current
+            elif current == "{":
+                depth += 1
+            elif current == "}":
+                depth -= 1
+                if depth == 0:
+                    end = pos + 1
+                    break
+        # Options are a suffix.  Anything after the balanced object (such as
+        # the closing parenthesis of a JS call) proves this is code, not an
+        # options block.
+        if end < 0:
+            if round_depth == 0 and square_depth == 0:
+                return text[:comma].strip(), {}
+            continue
+        trailing = text[end:].strip()
+        if trailing not in ("", ";"):
+            continue
+        options = _parse_legacy_options(text[start:end])
         if isinstance(options, dict):
             return text[:comma].strip(), options
+        # The trailing object looked like request options but was malformed.
+        # Keep the URL usable and do not leak the object into the request URL.
+        return text[:comma].strip(), {}
     return text, {}
+
+
+def _parse_legacy_options(text: str) -> Any:
+    """Parse JSON or the common JavaScript-style literal used by book sources."""
+    raw = str(text or "").strip().rstrip(",;")
+    if not raw:
+        return None
+    try:
+        return json.loads(raw)
+    except (ValueError, TypeError):
+        pass
+    try:
+        import ast
+
+        candidate = raw
+        candidate = re.sub(
+            r"([{,]\s*)([A-Za-z_$][\w$]*)(\s*:)",
+            lambda m: f'{m.group(1)}"{m.group(2)}"{m.group(3)}',
+            candidate,
+        )
+        candidate = re.sub(r"\btrue\b", "True", candidate, flags=re.I)
+        candidate = re.sub(r"\bfalse\b", "False", candidate, flags=re.I)
+        candidate = re.sub(r"\bnull\b", "None", candidate, flags=re.I)
+        return ast.literal_eval(candidate)
+    except Exception:
+        return None
 
 
 def _evaluate_js_template(
@@ -285,6 +849,7 @@ def _render_template(
     source: Mapping[str, Any] | None = None,
     js_state: Any = None,
     http_client: Any = None,
+    node: Any = None,
 ) -> str:
     try:
         enc = charset or "utf-8"
@@ -306,6 +871,44 @@ def _render_template(
         return match.group(0)
 
     rendered = re.sub(r"\{\{\s*([^{}]+?)\s*\}\}", replace, text or "")
+    if "@put" in rendered.lower():
+        rendered = _process_put_directives(
+            rendered,
+            node,
+            base_url=base_url,
+            source=source,
+            js_state=js_state,
+            http_client=http_client,
+            key=key,
+            page=int(page),
+        )
+    if "@get" in rendered.lower():
+        rendered = _substitute_get_values(rendered, js_state)
+    if _inline_template_has_rule(rendered):
+        state = _js_state_for(source, js_state)
+
+        def replace_rule(match: re.Match[str]) -> str:
+            expression = match.group(1).strip()
+            if expression.startswith("@@"):
+                expression = expression[2:].strip()
+            elif expression.startswith("@") and not expression.lower().startswith("@js"):
+                expression = expression[1:].strip()
+            elif not expression.startswith("$"):
+                return match.group(0)
+            if node is None:
+                return ""
+            return extract_text(
+                node,
+                expression,
+                base_url=base_url,
+                source=source,
+                js_state=state,
+                http_client=http_client,
+                key=key,
+                page=int(page),
+            )
+
+        rendered = _INLINE_TEMPLATE_RE.sub(replace_rule, rendered)
     if _JS_RE.search(rendered) or _inline_template_has_js(rendered):
         return _evaluate_js_template(
             rendered,
@@ -354,6 +957,19 @@ def build_request(
         scheme = urllib.parse.urlsplit(base_url).scheme or "https"
         rendered_url = f"{scheme}:{rendered_url}"
     rendered_url = urllib.parse.urljoin(base_url or "", rendered_url)
+    # Legado performs the equivalent of Android Uri.encode on the rendered URL:
+    # literal spaces / non-ASCII characters (for example an unquoted Chinese
+    # query value from a POST-style search template) must be percent-encoded
+    # before urllib parses the request.  Existing %XX escapes are preserved.
+    try:
+        rendered_url = urllib.parse.quote(
+            rendered_url,
+            safe=":/?&=#%+@!$'()*,;~[]-._",
+            encoding="utf-8",
+            errors="strict",
+        )
+    except (UnicodeError, ValueError) as exc:
+        raise ChannelError(f"无效的 URL 编码：{exc}", "invalid_url") from exc
     if not _is_http_url(rendered_url):
         raise ChannelError(f"不支持的请求地址：{rendered_url}", "invalid_url")
     method = str(options.get("method") or "GET").upper()
@@ -394,7 +1010,19 @@ def build_request(
             headers[str(header_key)] = value_text
     if method == "POST" and body is not None and not any(k.lower() == "content-type" for k in headers):
         headers["Content-Type"] = "application/x-www-form-urlencoded"
-    return RequestSpec(url=rendered_url, method=method, body=body, headers=headers, charset=charset)
+    follow_raw = options.get("followRedirect", options.get("followRedirects", True))
+    if isinstance(follow_raw, str):
+        follow_redirects = follow_raw.strip().lower() not in ("false", "0", "no", "off", "")
+    else:
+        follow_redirects = bool(follow_raw)
+    return RequestSpec(
+        url=rendered_url,
+        method=method,
+        body=body,
+        headers=headers,
+        charset=charset,
+        follow_redirects=follow_redirects,
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -412,7 +1040,13 @@ def _clean_text(text: str) -> str:
 def _split_cleanup(rule: str) -> tuple[str, str, str, bool]:
     """Return ``(core, pattern, replacement, first_only)``."""
     text = rule.strip()
-    idx = text.find("##")
+    # ``##`` may belong to a rule embedded inside a template placeholder, e.g.
+    # ``{{@@.tab@text##prefix##}}``. Only treat delimiters outside templates
+    # as the beginning of the rule's own cleanup regex.
+    masked = re.sub(
+        r"\{\{.*?\}\}", lambda m: "\x00" * len(m.group(0)), text, flags=re.DOTALL
+    )
+    idx = masked.find("##")
     if idx < 0:
         return text, "", "", False
     core = text[:idx]
@@ -434,20 +1068,100 @@ def _split_cleanup(rule: str) -> tuple[str, str, str, bool]:
 def _apply_cleanup(text: str, pattern: str, replacement: str, first_only: bool) -> str:
     if not pattern:
         return text
+    normalized = _normalize_java_inline_flags(pattern)
     try:
-        regex = re.compile(pattern, re.DOTALL)
-    except re.error as exc:
-        raise ChannelError(f"书源清理正则无效：{exc}", "invalid_rule") from exc
+        # Legado applies content cleanup regexes line by line (Java's ``.``
+        # does not cross line terminators unless the rule opts into ``(?s)``).
+        regex = re.compile(normalized)
+    except re.error:
+        # A malformed or unsupported cleanup regex should not abort the
+        # whole extraction rule; leave the text for the next cleanup step.
+        return text
 
     def repl(match: re.Match[str]) -> str:
         if not replacement:
             return ""
+        # Legado / Java regex replacements use $1 / ${1}; translate them to
+        # Python's group syntax while leaving escaped dollars untouched.
+        expanded = re.sub(r"\$\{(\d+)\}", r"\\g<\1>", replacement)
+        expanded = re.sub(r"(?<!\\)\$(\d+)", r"\\g<\1>", expanded)
         try:
-            return match.expand(replacement)
+            return match.expand(expanded)
         except (re.error, IndexError):
             return replacement
 
     return regex.sub(repl, text, count=1 if first_only else 0)
+
+
+def _normalize_java_inline_flags(pattern: str) -> str:
+    """Rewrite Java-style global inline flags as Python scoped flag groups."""
+    supported = set("imsx")
+    token_re = re.compile(r"\(\?([A-Za-z]*)(?:-([A-Za-z]*))?\)")
+
+    def difference(target: set[str], parent: set[str]) -> str:
+        enabled = "".join(sorted(target - parent))
+        disabled = "".join(sorted(parent - target))
+        if enabled and disabled:
+            return f"?{enabled}-{disabled}:"
+        if enabled:
+            return f"?{enabled}:"
+        return f"?-{disabled}:"
+
+    def parse(index: int, active: set[str], stop_at_close: bool) -> tuple[str, int]:
+        out: list[str] = []
+        while index < len(pattern):
+            char = pattern[index]
+            if char == "\\" and index + 1 < len(pattern):
+                out.append(pattern[index : index + 2])
+                index += 2
+                continue
+            if char == "[":
+                # Copy a character class verbatim, honouring escapes and a
+                # leading ``]``/``^]`` literal.
+                start = index
+                index += 1
+                if index < len(pattern) and pattern[index] == "^":
+                    index += 1
+                if index < len(pattern) and pattern[index] == "]":
+                    index += 1
+                while index < len(pattern):
+                    if pattern[index] == "\\" and index + 1 < len(pattern):
+                        index += 2
+                        continue
+                    if pattern[index] == "]":
+                        index += 1
+                        break
+                    index += 1
+                out.append(pattern[start:index])
+                continue
+            if char == "(" and pattern.startswith("(?", index):
+                match = token_re.match(pattern, index)
+                if match:
+                    raw_on, raw_off = match.group(1) or "", match.group(2) or ""
+                    target = set(active)
+                    target.update(ch for ch in raw_on if ch in supported)
+                    target.difference_update(ch for ch in raw_off if ch in supported)
+                    inner, next_index = parse(match.end(), target, stop_at_close)
+                    if target != active:
+                        prefix = difference(target, active)
+                        inner = f"({prefix}{inner})"
+                    out.append(inner)
+                    return "".join(out), next_index
+                out.append(char)
+                index += 1
+                continue
+            if char == "(":
+                inner, index = parse(index + 1, active, True)
+                out.append("(" + inner + ")")
+                continue
+            if char == ")" and stop_at_close:
+                return "".join(out), index + 1
+            out.append(char)
+            index += 1
+        return "".join(out), index
+
+    result, _end = parse(0, set(), False)
+    return result
 
 
 def apply_replace_regex(text: str, spec: Any) -> str:
@@ -473,6 +1187,26 @@ def apply_replace_regex(text: str, spec: Any) -> str:
     return result
 
 
+def _html_content_to_text(value: str) -> str:
+    """Turn an HTML chapter body into readable text before cleanup.
+
+    Legado content rules very often end in ``@html`` and pair that with
+    ``replaceRegex`` patterns such as ``.*广告.*``.  Those patterns are
+    authored against rendered text lines, not against the raw one-line HTML
+    markup; running them on markup lets ``.*`` swallow the whole chapter.
+    """
+    if not value or not re.search(r"<[a-zA-Z!/][^>]*>", value):
+        return value
+    soup = _parse_html(value)
+    for tag in soup.find_all(["br", "hr"]):
+        tag.replace_with("\n")
+    for tag in soup.find_all(
+        ["p", "div", "li", "h1", "h2", "h3", "h4", "h5", "h6", "tr", "section", "article"]
+    ):
+        tag.insert_after("\n")
+    return _clean_text(soup.get_text())
+
+
 # ---------------------------------------------------------------------------
 # DOM / JSON extraction
 # ---------------------------------------------------------------------------
@@ -481,9 +1215,36 @@ def _parse_html(text: str) -> Any:
     if BeautifulSoup is None:
         raise ChannelError("缺少 HTML 解析依赖（beautifulsoup4）", "parse_error")
     try:
-        return BeautifulSoup(text or "", "html.parser")
+        raw_text = text or ""
+        soup = BeautifulSoup(raw_text, "html.parser")
+        # Legado exposes the original response body to rule scripts as ``src``
+        # (distinct from the current per-field ``result``).  Keep it on the
+        # document so field rules evaluated on descendant nodes can recover it.
+        try:
+            object.__setattr__(soup, "_legado_raw_source", raw_text)
+        except Exception:
+            pass
+        return soup
     except Exception as exc:  # noqa: BLE001
         raise ChannelError(f"HTML 解析失败：{exc}", "parse_error") from exc
+
+
+def _raw_source_for_node(node: Any) -> str:
+    """Return the original HTML/JSON page text owning *node*, if known."""
+    if node is None or isinstance(node, (str, bytes, int, float, bool)):
+        return ""
+    seen: set[int] = set()
+    current = node
+    while current is not None and id(current) not in seen:
+        seen.add(id(current))
+        raw = getattr(current, "_legado_raw_source", None)
+        if isinstance(raw, str):
+            return raw
+        parent = getattr(current, "parent", None)
+        if parent is None:
+            break
+        current = parent
+    return ""
 
 
 def _parse_root(text: str, *, prefer_json: bool = False) -> Any:
@@ -556,17 +1317,37 @@ def _node_value(node: Any, modifier: str | None) -> Any:
                 if BeautifulSoup is not None and isinstance(child, NavigableString)
             )
         if modifier == "html":
-            return str(node)
+            return _html_outer(node)
         value = node.get(modifier)
         return "" if value is None else value
     return ""
 
 
-def _split_suffix(segment: str) -> tuple[str, list[str], tuple[int, ...] | None]:
+def _split_suffix(
+    segment: str,
+) -> tuple[str, list[str], int | tuple[int, ...] | slice | None, list[tuple[str, int]]]:
     core = segment
     exclusions: list[str] = []
-    indices: tuple[int, ...] | None = None
+    indices: int | tuple[int, ...] | slice | None = None
+    filters: list[tuple[str, int]] = []
     while True:
+        jquery = re.search(r":(lt|gt|eq)\(\s*(-?\d+)\s*\)$", core, re.IGNORECASE)
+        if jquery:
+            filters.insert(0, (jquery.group(1).lower(), int(jquery.group(2))))
+            core = core[: jquery.start()]
+            continue
+        bracket_range = re.search(r"\[\s*(-?\d*)\s*:\s*(-?\d*)\s*(?::\s*(-?\d+)\s*)?\]$", core)
+        if bracket_range and indices is None:
+            def bound(value: str) -> int | None:
+                return int(value) if value not in ("", "-") else None
+            indices = slice(bound(bracket_range.group(1)), bound(bracket_range.group(2)), bound(bracket_range.group(3) or ""))
+            core = core[: bracket_range.start()]
+            continue
+        bracket_index = re.search(r"\[\s*(-?\d+)\s*\]$", core)
+        if bracket_index and indices is None:
+            indices = (int(bracket_index.group(1)),)
+            core = core[: bracket_index.start()]
+            continue
         match = re.search(r"!([-\d:]+)$", core)
         if not match:
             break
@@ -580,18 +1361,19 @@ def _split_suffix(segment: str) -> tuple[str, list[str], tuple[int, ...] | None]
     if multi:
         core = multi.group(1)
         indices = tuple(int(part) for part in multi.group(2).split(":"))
-        return core, exclusions, indices
+        return core, exclusions, indices, filters
     single = re.search(r"^(.+?)\.([+-]?\d+)$", core)
     if single:
         core = single.group(1)
         indices = (int(single.group(2)),)
-    return core, exclusions, indices
+    return core, exclusions, indices, filters
 
 
 def _apply_slice(
     values: list[Any],
     exclusions: list[str],
-    index: int | tuple[int, ...] | list[int] | None,
+    index: int | tuple[int, ...] | list[int] | slice | None,
+    filters: list[tuple[str, int]] | None = None,
 ) -> list[Any]:
     total = len(values)
     excluded: set[int] = set()
@@ -607,8 +1389,23 @@ def _apply_slice(
             if 0 <= resolved < total:
                 excluded.add(resolved)
     result = [value for i, value in enumerate(values) if i not in excluded]
+    if filters:
+        original = result
+        total = len(original)
+        keep: set[int] = set(range(total))
+        for kind, number in filters:
+            position = number if number >= 0 else total + number
+            if kind == "lt":
+                keep &= {i for i in range(total) if i < position}
+            elif kind == "gt":
+                keep &= {i for i in range(total) if i > position}
+            elif kind == "eq":
+                keep &= {position} if 0 <= position < total else set()
+        result = [value for i, value in enumerate(original) if i in keep]
     if index is None:
         return result
+    if isinstance(index, slice):
+        return result[index]
     if isinstance(index, int):
         requested = (index,)
     else:
@@ -624,7 +1421,69 @@ def _apply_slice(
     return selected
 
 
+_ATTR_REGEX_SELECTOR = re.compile(
+    r"\[\s*([A-Za-z_:][\w:.-]*)\s*~\s*=\s*"
+    r"(?:\"((?:\\.|[^\"])*)\"|'((?:\\.|[^'])*)'|([^\]]*?))\s*\]"
+)
+
+
+_CSS_UNQUOTED_ATTR = re.compile(
+    r'\[\s*([A-Za-z_:][\w:.-]*)\s*([~|^$*!]?=)\s*([^\]"\'\s]+)\s*\]'
+)
+
+
+def _quote_css_attr_values(selector: str) -> str:
+    """Accept Jsoup-style unquoted attribute values before handing to SoupSieve."""
+
+    def replace(match: re.Match[str]) -> str:
+        value = match.group(3).replace("\\", "\\\\").replace('"', '\\"')
+        return f'[{match.group(1)}{match.group(2)}"{value}"]'
+
+    return _CSS_UNQUOTED_ATTR.sub(replace, selector)
+
+
+def _translate_css(core: str) -> tuple[str, list[tuple[str, re.Pattern[str]]]]:
+    """Translate the small Jsoup CSS dialect used by Legado sources."""
+    regex_filters: list[tuple[str, re.Pattern[str]]] = []
+
+    def replace(match: re.Match[str]) -> str:
+        attribute = match.group(1)
+        raw = match.group(2)
+        if raw is None:
+            raw = match.group(3) if match.group(3) is not None else match.group(4) or ""
+        raw = raw.replace('\\"', '"').replace("\\'", "'").replace("\\\\", "\\")
+        try:
+            pattern = re.compile(raw)
+        except re.error as exc:
+            raise ChannelError(f"书源选择器正则无效：{raw!r} ({exc})", "invalid_rule") from exc
+        regex_filters.append((attribute, pattern))
+        return f"[{attribute}]"
+
+    translated = _ATTR_REGEX_SELECTOR.sub(replace, core)
+    # Template concatenation can leave an empty comparison value (for example
+    # ``img[alt*=]`` when ``book.name`` is still blank in a book-info script).
+    # Jsoup itself rejects that syntax; treating the empty substring/prefix/
+    # suffix as plain attribute presence keeps the rest of the rule usable.
+    translated = re.sub(
+        r"\[\s*([A-Za-z_:][\w:.-]*)\s*([*^$|~]?=)\s*\]",
+        lambda m: (
+            f'[{m.group(1)}=""]' if m.group(2) == "=" else f"[{m.group(1)}]"
+        ),
+        translated,
+    )
+    # SoupSieve requires CSS attribute values to be quoted, while Jsoup and
+    # many Legado sources accept ``[property=og:novel:book_name]`` verbatim.
+    translated = _quote_css_attr_values(translated)
+    return translated, regex_filters
+
+
 def _select_nodes(current: list[Any], core: str) -> list[Any]:
+    core = core.strip()
+    # Legado supports an explicit ``css:`` / ``@css:`` prefix (any case).
+    if core[:4].lower() == "css:":
+        core = core[4:].strip()
+    if core[:5].lower() == "@css:":
+        core = core[5:].strip()
     if not core or core == "children":
         if core == "children":
             result: list[Any] = []
@@ -659,6 +1518,7 @@ def _select_nodes(current: list[Any], core: str) -> list[Any]:
                 collected.append(root)
         return collected
     css = core
+    regex_filters: list[tuple[str, re.Pattern[str]]] = []
     if core.startswith("class."):
         classes = [part for part in re.split(r"[.\s]+", core[6:]) if part]
         if not classes:
@@ -699,6 +1559,7 @@ def _select_nodes(current: list[Any], core: str) -> list[Any]:
     elif core.startswith("tag."):
         parts = [part for part in core[4:].split() if part]
         css = parts[0] + "".join("." + p for p in parts[1:]) if parts else ""
+    css, regex_filters = _translate_css(css)
     if not css:
         return list(current)
     result = []
@@ -707,9 +1568,26 @@ def _select_nodes(current: list[Any], core: str) -> list[Any]:
         if not callable(select):
             continue
         try:
+            # Jsoup's ``Element.select`` matches the context element itself when
+            # it satisfies the query, while BeautifulSoup only searches
+            # descendants.  Default rules such as ``class.list@li`` applied to
+            # the ``li`` nodes themselves rely on the Jsoup behaviour.
+            if _soupsieve is not None and isinstance(root, Tag):
+                try:
+                    if _soupsieve.match(css, root):
+                        result.append(root)
+                except Exception:
+                    pass
             result.extend(select(css))
         except Exception as exc:  # noqa: BLE001
             raise ChannelError(f"书源选择器无效：{core!r} ({exc})", "invalid_rule") from exc
+    for attribute, pattern in regex_filters:
+        result = [
+            node for node in result
+            if hasattr(node, "get")
+            and node.get(attribute) is not None
+            and pattern.search(str(node.get(attribute))) is not None
+        ]
     return result
 
 
@@ -723,13 +1601,50 @@ def _jsonpath_values(root: Any, expr: str) -> list[Any]:
             root = json.loads(root)
         except Exception:
             return []
+    def find_bracket_end(source: str, start: int) -> int:
+        quote = ""
+        escaped = False
+        parens = 0
+        nested = 0
+        for index in range(start + 1, len(source)):
+            ch = source[index]
+            if quote:
+                if escaped:
+                    escaped = False
+                elif ch == "\\":
+                    escaped = True
+                elif ch == quote:
+                    quote = ""
+                continue
+            if ch in ("'", '"'):
+                quote = ch
+            elif ch in "([":
+                nested += 1
+            elif ch in ")]":
+                if ch == "]" and nested == 0:
+                    return index
+                if ch == ")":
+                    parens = max(0, parens - 1)
+                nested = max(0, nested - 1)
+            elif ch == "]" and nested == 0:
+                return index
+        return -1
+
     tokens: list[tuple[str, Any]] = []
     i = 1
     length = len(text)
     while i < length:
-        if text[i] == ".":
+        ch = text[i]
+        if ch == ".":
             if i + 1 < length and text[i + 1] == ".":
                 i += 2
+                if i < length and text[i] == "[":
+                    tokens.append(("recursive_all", None))
+                    continue
+                if i < length and text[i] == "*":
+                    tokens.append(("recursive_all", None))
+                    i += 1
+                    continue
                 start = i
                 while i < length and (text[i].isalnum() or text[i] in "_-"):
                     i += 1
@@ -737,35 +1652,53 @@ def _jsonpath_values(root: Any, expr: str) -> list[Any]:
                 if not key:
                     raise ChannelError(f"JSONPath 表达式无效：{expr}", "invalid_rule")
                 tokens.append(("recursive", key))
-            else:
+                continue
+            i += 1
+            if i >= length:
+                break
+            if text[i] == "[":
+                # ``$.[0]`` / ``$.[*]`` are commonly emitted by Legado rules.
+                continue
+            if text[i] == "*":
+                tokens.append(("wildcard", None))
                 i += 1
-                if i < length and text[i] == "*":
-                    tokens.append(("wildcard", None))
-                    i += 1
-                else:
-                    start = i
-                    while i < length and (text[i].isalnum() or text[i] in "_-"):
-                        i += 1
-                    key = text[start:i]
-                    if not key:
-                        raise ChannelError(f"JSONPath 表达式无效：{expr}", "invalid_rule")
-                    tokens.append(("key", key))
-        elif text[i] == "[":
-            end = text.find("]", i)
+                continue
+            start = i
+            while i < length and (text[i].isalnum() or text[i] in "_ -"):
+                i += 1
+            key = text[start:i].strip()
+            if not key:
+                raise ChannelError(f"JSONPath 表达式无效：{expr}", "invalid_rule")
+            tokens.append(("key", key))
+        elif ch == "[":
+            end = find_bracket_end(text, i)
             if end < 0:
                 raise ChannelError(f"JSONPath 表达式无效：{expr}", "invalid_rule")
             inner = text[i + 1 : end].strip()
             i = end + 1
             if inner == "*":
-                tokens.append(("wildcard", None))
+                if not tokens or tokens[-1][0] != "recursive_all":
+                    tokens.append(("wildcard", None))
+            elif inner.startswith("?(") and inner.endswith(")"):
+                tokens.append(("filter", inner[2:-1].strip()))
+            elif inner.startswith("(") and inner.endswith(")"):
+                tokens.append(("filter", inner[1:-1].strip()))
             elif inner.startswith(("'", '"')) and inner.endswith(inner[0]):
-                tokens.append(("key", inner[1:-1]))
+                tokens.append(("key", _unquote_directive(inner)))
+            elif ":" in inner and re.fullmatch(r"-?\d*\s*:\s*-?\d*(?:\s*:\s*-?\d*)?", inner):
+                bounds = [part.strip() for part in inner.split(":")]
+                values = [int(part) if part not in ("", "-") else None for part in bounds]
+                while len(values) < 3:
+                    values.append(None)
+                tokens.append(("slice", slice(values[0], values[1], values[2])))
             else:
                 try:
                     tokens.append(("index", int(inner)))
-                except ValueError as exc:
-                    raise ChannelError(f"JSONPath 表达式无效：{expr}", "invalid_rule") from exc
-        elif text[i].isspace():
+                except ValueError:
+                    raise ChannelError(
+                        f"JSONPath 表达式无效：{expr}", "invalid_rule"
+                    ) from None
+        elif ch.isspace():
             i += 1
         else:
             raise ChannelError(f"JSONPath 表达式无效：{expr}", "invalid_rule")
@@ -782,10 +1715,149 @@ def _jsonpath_values(root: Any, expr: str) -> list[Any]:
             for value in node:
                 descend(value, key, output)
 
+    def split_condition(condition: str, operator: str) -> list[str]:
+        parts: list[str] = []
+        depth = 0
+        quote = ""
+        escaped = False
+        start = 0
+        index = 0
+        while index < len(condition):
+            ch = condition[index]
+            if quote:
+                if escaped:
+                    escaped = False
+                elif ch == "\\":
+                    escaped = True
+                elif ch == quote:
+                    quote = ""
+                index += 1
+                continue
+            if ch in ("'", '"'):
+                quote = ch
+            elif ch in "([":
+                depth += 1
+            elif ch in ")]":
+                depth = max(0, depth - 1)
+            elif depth == 0 and condition.startswith(operator, index):
+                parts.append(condition[start:index])
+                index += len(operator)
+                start = index
+                continue
+            index += 1
+        parts.append(condition[start:])
+        return parts
+
+    def evaluate_path(item: Any, path: str) -> list[Any]:
+        path = path.strip()
+        if not path:
+            return []
+        if path == "@":
+            return [item]
+        if path.startswith("@"):
+            path = "$" + path[1:]
+        if not path.startswith("$"):
+            return []
+        try:
+            return _jsonpath_values(item, path)
+        except ChannelError:
+            return []
+
+    def parse_literal(raw: str) -> Any:
+        value = raw.strip()
+        if len(value) >= 2 and value[0] == value[-1] and value[0] in ("'", '"'):
+            try:
+                return json.loads(value) if value[0] == '"' else ast.literal_eval(value)
+            except (ValueError, SyntaxError):
+                return value[1:-1]
+        lower = value.lower()
+        if lower in ("true", "false"):
+            return lower == "true"
+        if lower in ("null", "nil", "none"):
+            return None
+        try:
+            return int(value)
+        except ValueError:
+            try:
+                return float(value)
+            except ValueError:
+                return value
+
+    def compare(left: Any, operator: str, right: Any) -> bool:
+        if operator == "=~":
+            if not isinstance(right, re.Pattern):
+                return False
+            return right.search(_tag_text(left)) is not None
+        if isinstance(left, str) and isinstance(right, str):
+            pass
+        elif isinstance(left, (int, float)) and isinstance(right, (int, float)):
+            pass
+        elif operator in ("==", "!=") and left is None or right is None:
+            pass
+        else:
+            left = _tag_text(left)
+            right = _tag_text(right)
+        try:
+            if operator == "==":
+                return left == right
+            if operator == "!=":
+                return left != right
+            if operator == ">":
+                return left > right
+            if operator == "<":
+                return left < right
+            if operator == ">=":
+                return left >= right
+            if operator == "<=":
+                return left <= right
+            if operator == "in":
+                return left in right
+        except TypeError:
+            return False
+        return False
+
+    def evaluate_atom(item: Any, atom: str) -> bool:
+        atom = atom.strip()
+        while atom.startswith("(") and atom.endswith(")"):
+            atom = atom[1:-1].strip()
+        if not atom:
+            return True
+        match = re.match(r"^(.+?)\s*(==|!=|>=|<=|>|<|=~)\s*(.+)$", atom)
+        if match is None:
+            return any(_tag_text(value) not in ("", "0", "false", "False", "None") for value in evaluate_path(item, atom))
+        path, operator, raw_right = match.group(1).strip(), match.group(2), match.group(3).strip()
+        if operator == "=~":
+            regex_match = re.match(r"^/(.*)/([a-z]*)$", raw_right, re.DOTALL)
+            if regex_match is None:
+                right_value: Any = None
+            else:
+                flags = re.IGNORECASE if "i" in regex_match.group(2) else 0
+                try:
+                    right_value = re.compile(regex_match.group(1), flags)
+                except re.error:
+                    right_value = None
+        else:
+            right_value = parse_literal(raw_right)
+        values = evaluate_path(item, path)
+        if not values:
+            return operator == "!="
+        return any(compare(value, operator, right_value) for value in values)
+
+    def evaluate_condition(item: Any, condition: str) -> bool:
+        condition = condition.strip()
+        for disjunct in split_condition(condition, "||"):
+            if all(evaluate_atom(item, part) for part in split_condition(disjunct, "&&")):
+                return True
+        return False
+
     for kind, arg in tokens:
         nxt: list[Any] = []
         if kind == "key":
             for node in current:
+                if arg == "length":
+                    if isinstance(node, (list, tuple, Mapping, str)):
+                        nxt.append(len(node))
+                    continue
                 if isinstance(node, Mapping) and arg in node:
                     nxt.append(node[arg])
                 elif isinstance(node, list):
@@ -808,6 +1880,25 @@ def _jsonpath_values(root: Any, expr: str) -> list[Any]:
         elif kind == "recursive":
             for node in current:
                 descend(node, str(arg), nxt)
+        elif kind == "recursive_all":
+            for node in current:
+                nxt.append(node)
+                if isinstance(node, Mapping):
+                    for value in node.values():
+                        nxt.extend(_jsonpath_values(value, "$..*"))
+                elif isinstance(node, (list, tuple)):
+                    for value in node:
+                        nxt.extend(_jsonpath_values(value, "$..*"))
+        elif kind == "filter":
+            for node in current:
+                candidates = node if isinstance(node, (list, tuple)) else [node]
+                for candidate in candidates:
+                    if evaluate_condition(candidate, str(arg)):
+                        nxt.append(candidate)
+        elif kind == "slice":
+            for node in current:
+                if isinstance(node, (list, tuple)):
+                    nxt.extend(node[arg])
         current = nxt
     return current
 
@@ -849,13 +1940,63 @@ def _xpath_values(root: Any, expr: str) -> list[Any]:
     return values
 
 
-def _eval_rule_values(root: Any, rule: str) -> list[Any]:
+def _eval_rule_values(
+    root: Any,
+    rule: str,
+    *,
+    base_url: str = "",
+    source: Mapping[str, Any] | None = None,
+    js_state: Any = None,
+    http_client: Any = None,
+    key: str = "",
+    page: int = 1,
+) -> list[Any]:
+    if "@put" in str(rule or "").lower():
+        rule = _process_put_directives(
+            rule,
+            root,
+            base_url=base_url,
+            source=source,
+            js_state=js_state,
+            http_client=http_client,
+            key=key,
+            page=page,
+        )
+    if "@get" in str(rule or "").lower():
+        rule, direct = _process_get_directives(rule, js_state=js_state)
+        if direct is not None:
+            return list(direct)
     core, _pattern, _replacement, _first = _split_cleanup(str(rule or ""))
     core = core.strip()
     if not core:
         return []
-    if core.startswith("@XPath:"):
-        return _xpath_values(root, core[len("@XPath:") :].strip())
+    lower_core = core.lower()
+    if lower_core.startswith(("@json:", "json:")):
+        core = core.split(":", 1)[1].strip()
+        lower_core = core.lower()
+    if lower_core.startswith(("@xpath:", "xpath:")):
+        return _xpath_values(root, core.split(":", 1)[1].strip())
+    if "%%" in core:
+        groups = [
+            _eval_rule_values(
+                root,
+                piece,
+                base_url=base_url,
+                source=source,
+                js_state=js_state,
+                http_client=http_client,
+                key=key,
+                page=page,
+            )
+            for piece in core.split("%%")
+            if piece.strip()
+        ]
+        merged: list[Any] = []
+        for index in range(max((len(group) for group in groups), default=0)):
+            for group in groups:
+                if index < len(group):
+                    merged.append(group[index])
+        return merged
     if core.startswith("//") or core.startswith("(//"):
         return _xpath_values(root, core)
     if core.startswith("$"):
@@ -874,7 +2015,7 @@ def _eval_rule_values(root: Any, rule: str) -> list[Any]:
             break
         # An attribute extraction can be final in any segment; a plain token such as
         # 'href' should not be re-interpreted as a CSS tag.
-        core_seg, exclusions, index = _split_suffix(segment)
+        core_seg, exclusions, index, _filters = _split_suffix(segment)
         if core_seg in _ATTRS:
             current = _apply_slice(
                 [_node_value(node, core_seg) for node in current], exclusions, index
@@ -886,8 +2027,13 @@ def _eval_rule_values(root: Any, rule: str) -> list[Any]:
                 next_current.extend(_jsonpath_values(node, core_seg))
             current = _apply_slice(next_current, exclusions, index)
             continue
-        if core_seg.startswith("@XPath:") or core_seg.startswith("//"):
-            expr = core_seg[len("@XPath:") :].strip() if core_seg.startswith("@XPath:") else core_seg
+        seg_lower = core_seg.lower()
+        if seg_lower.startswith(("@xpath:", "xpath:")) or core_seg.startswith("//"):
+            expr = (
+                core_seg.split(":", 1)[1].strip()
+                if seg_lower.startswith(("@xpath:", "xpath:"))
+                else core_seg
+            )
             next_current = []
             for node in current:
                 next_current.extend(_xpath_values(node, expr))
@@ -917,8 +2063,21 @@ def _eval_rule_values(root: Any, rule: str) -> list[Any]:
     return current
 
 
-def _js_initial_result(node: Any, mode: str = "text") -> Any:
-    """The value of ``result`` before the first rule segment has run."""
+def _js_initial_result(node: Any, mode: str = "text", script: str = "") -> Any:
+    """The value of ``result`` before the first rule segment has run.
+
+    Legado hands a JSON object/list item to scripts as an object, so rules
+    such as ``result.chapterId`` work directly.  A number of sources instead
+    expect the parsed JSON text (``JSON.parse(result)``); keep the historical
+    serialized form only for those scripts.
+    """
+    if isinstance(node, Mapping) and mode == "text" and not re.search(
+        r"JSON\.parse\s*\(\s*(?:String\s*\(\s*)?result", script or ""
+    ):
+        try:
+            return json.loads(json.dumps(dict(node), ensure_ascii=False, default=str))
+        except (TypeError, ValueError):
+            return dict(node)
     if isinstance(node, Mapping) or isinstance(node, (list, tuple)):
         try:
             return json.dumps(node, ensure_ascii=False, default=str)
@@ -926,7 +2085,7 @@ def _js_initial_result(node: Any, mode: str = "text") -> Any:
             return str(node)
     if node is None:
         return ""
-    return str(node)
+    return _html_outer(node)
 
 
 def _js_prefix_value(
@@ -940,9 +2099,10 @@ def _js_prefix_value(
     http_client: Any,
     key: str = "",
     page: int = 1,
+    script: str = "",
 ) -> Any:
     if not prefix:
-        return _js_initial_result(node, mode)
+        return _js_initial_result(node, mode, script=script)
     context = dict(
         base_url=base_url,
         source=source,
@@ -968,7 +2128,7 @@ def _js_prefix_value(
         elif isinstance(value, (str, int, float, bool)) or value is None:
             converted.append(value)
         else:
-            converted.append(str(value))
+            converted.append(_html_outer(value))
     return converted
 
 
@@ -995,6 +2155,18 @@ def _expand_inline_rule(
             return str(int(page))
         if expression == "page-1":
             return str(max(0, int(page) - 1))
+        if expression.startswith("@@") or expression.startswith("$"):
+            actual = expression[2:].strip() if expression.startswith("@@") else expression
+            return extract_text(
+                node,
+                actual,
+                base_url=base_url,
+                source=source,
+                js_state=state,
+                http_client=http_client,
+                key=key,
+                page=page,
+            )
         value = _js_call(
             expression,
             result=initial,
@@ -1004,10 +2176,46 @@ def _expand_inline_rule(
             http_client=http_client,
             key=key,
             page=page,
+            src=_raw_source_for_node(node),
         )
         return _js_value_text(value)
 
     return _INLINE_TEMPLATE_RE.sub(replace, rule)
+
+
+def _expand_rule_placeholders_in_js(
+    text: str,
+    *,
+    node: Any,
+    base_url: str,
+    source: Mapping[str, Any] | None,
+    js_state: Any,
+    http_client: Any,
+    key: str = "",
+    page: int = 1,
+) -> str:
+    """Expand Legado ``{{@@rule}}`` / ``{{$path}}`` placeholders in JS code.
+
+    Explicit rule placeholders are resolved before JavaScript runs; other
+    ``{{ expr }}`` segments remain JavaScript and are evaluated by the engine.
+    """
+    def replace(match: re.Match[str]) -> str:
+        expression = match.group(1).strip()
+        if not (expression.startswith("@@") or expression.startswith("$")):
+            return match.group(0)
+        actual = expression[2:].strip() if expression.startswith("@@") else expression
+        return extract_text(
+            node,
+            actual,
+            base_url=base_url,
+            source=source,
+            js_state=js_state,
+            http_client=http_client,
+            key=key,
+            page=page,
+        )
+
+    return _INLINE_TEMPLATE_RE.sub(replace, text)
 
 
 def _finish_js_result(
@@ -1036,15 +2244,25 @@ def _finish_js_result(
     raw_text = _js_value_text(js_value)
     if suffix:
         next_rule = suffix if suffix.lower().startswith("@js") else suffix.lstrip("@")
+        # A JS stage commonly returns an HTML string (``java.get("html")``) or
+        # a JSON string that a following CSS/JSONPath rule walks.  Only the JS
+        # engine itself consumes a raw string; the rule evaluators expect a
+        # parsed DOM/JSON root, so parse once here before chaining.
+        suffix_node: Any = raw_text
+        if not next_rule.strip().lower().startswith(("@js", "<js")):
+            try:
+                suffix_node = _parse_root(raw_text)
+            except ChannelError:
+                suffix_node = raw_text
         if mode == "text":
-            value_text = extract_text(raw_text, next_rule, **context)
+            value_text = extract_text(suffix_node, next_rule, **context)
             if pattern:
                 value_text = _clean_text(
                     _apply_cleanup(value_text, pattern, replacement, first_only)
                 )
             return _clean_text(value_text)
         if mode == "texts":
-            out = extract_texts(raw_text, next_rule, **context)
+            out = extract_texts(suffix_node, next_rule, **context)
             if pattern:
                 out = [
                     _clean_text(_apply_cleanup(item, pattern, replacement, first_only))
@@ -1052,9 +2270,11 @@ def _finish_js_result(
                 ]
             return [item for item in out if item]
         if mode == "list":
-            out_values = extract_list(raw_text, next_rule, **context)
+            out_values = extract_list(suffix_node, next_rule, **context)
         else:
-            out_values = extract_elements(raw_text, next_rule, **context)
+            out_values = extract_elements(suffix_node, next_rule, **context)
+        if mode in ("elements", "list"):
+            out_values = [_parse_js_collection_item(item) for item in out_values]
         if pattern:
             out_values = [
                 _clean_text(
@@ -1074,6 +2294,8 @@ def _finish_js_result(
             values = [_apply_cleanup(item, pattern, replacement, first_only) for item in values]
         return [_clean_text(item) for item in values if _clean_text(item)]
     values = _js_value_values(js_value)
+    if mode in ("elements", "list"):
+        values = [_parse_js_collection_item(item) for item in values]
     if pattern:
         values = [
             _apply_cleanup(_js_value_text(item), pattern, replacement, first_only)
@@ -1118,6 +2340,7 @@ def _extract_js_chain(
             http_client=http_client,
             key=key,
             page=page,
+            script=expression,
         )
         js_value = _js_call(
             expression,
@@ -1128,6 +2351,7 @@ def _extract_js_chain(
             http_client=http_client,
             key=key,
             page=page,
+            src=_raw_source_for_node(node),
         )
         return _finish_js_result(
             js_value,
@@ -1147,19 +2371,30 @@ def _extract_js_chain(
         prefix = core[: at_match.start()].strip()
         if prefix.endswith("@"):
             prefix = prefix[:-1].rstrip()
-        initial = _js_prefix_value(
-            node,
-            prefix,
-            mode=mode,
-            base_url=base_url,
-            source=source,
-            js_state=state,
-            http_client=http_client,
-            key=key,
-            page=page,
+        expanded_script = _expand_rule_placeholders_in_js(
+            core[at_match.end() :], node=node, base_url=base_url, source=source,
+            js_state=state, http_client=http_client, key=key, page=page,
         )
+        if "{{" in prefix and _inline_template_has_rule(prefix):
+            initial = _expand_rule_placeholders_in_js(
+                prefix, node=node, base_url=base_url, source=source,
+                js_state=state, http_client=http_client, key=key, page=page,
+            )
+        else:
+            initial = _js_prefix_value(
+                node,
+                prefix,
+                mode=mode,
+                base_url=base_url,
+                source=source,
+                js_state=state,
+                http_client=http_client,
+                key=key,
+                page=page,
+                script=expanded_script,
+            )
         js_value = _js_call(
-            core[at_match.end() :],
+            expanded_script,
             result=initial,
             base_url=base_url,
             source=source,
@@ -1167,6 +2402,7 @@ def _extract_js_chain(
             http_client=http_client,
             key=key,
             page=page,
+            src=_raw_source_for_node(node),
         )
         return _finish_js_result(
             js_value,
@@ -1186,19 +2422,30 @@ def _extract_js_chain(
         prefix = core[: tag_match.start()].strip()
         if prefix.endswith("@"):
             prefix = prefix[:-1].rstrip()
-        initial = _js_prefix_value(
-            node,
-            prefix,
-            mode=mode,
-            base_url=base_url,
-            source=source,
-            js_state=state,
-            http_client=http_client,
-            key=key,
-            page=page,
+        expanded_script = _expand_rule_placeholders_in_js(
+            tag_match.group(1), node=node, base_url=base_url, source=source,
+            js_state=state, http_client=http_client, key=key, page=page,
         )
+        if "{{" in prefix and _inline_template_has_rule(prefix):
+            initial = _expand_rule_placeholders_in_js(
+                prefix, node=node, base_url=base_url, source=source,
+                js_state=state, http_client=http_client, key=key, page=page,
+            )
+        else:
+            initial = _js_prefix_value(
+                node,
+                prefix,
+                mode=mode,
+                base_url=base_url,
+                source=source,
+                js_state=state,
+                http_client=http_client,
+                key=key,
+                page=page,
+                script=expanded_script,
+            )
         js_value = _js_call(
-            tag_match.group(1),
+            expanded_script,
             result=initial,
             base_url=base_url,
             source=source,
@@ -1206,6 +2453,7 @@ def _extract_js_chain(
             http_client=http_client,
             key=key,
             page=page,
+            src=_raw_source_for_node(node),
         )
         suffix = core[tag_match.end() :].strip()
         return _finish_js_result(
@@ -1239,6 +2487,36 @@ def extract_elements(
     """Evaluate a field rule on a node and return raw values / Tags."""
     if not isinstance(rule, str) or not rule.strip():
         return []
+    if "@put" in rule.lower():
+        rule = _process_put_directives(
+            rule,
+            node,
+            base_url=base_url,
+            source=source,
+            js_state=js_state,
+            http_client=http_client,
+            key=key,
+            page=page,
+        )
+        if not rule.strip():
+            return []
+    if _inline_template_rule_only(rule):
+        expanded = _expand_inline_rule(
+            rule,
+            node=node,
+            mode="elements",
+            base_url=base_url,
+            source=source,
+            js_state=js_state,
+            http_client=http_client,
+            key=key,
+            page=page,
+        )
+        core, pattern, replacement, first_only = _split_cleanup(expanded)
+        text = _clean_text(core)
+        if pattern:
+            text = _clean_text(_apply_cleanup(text, pattern, replacement, first_only))
+        return [text] if text else []
     if _fallback_precedes_js(rule):
         last_values: list[Any] = []
         for alt in rule.split("||"):
@@ -1310,7 +2588,16 @@ def extract_elements(
                 return values
             last_values = values
             continue
-        values = _eval_rule_values(node, alt)
+        values = _eval_rule_values(
+            node,
+            alt,
+            base_url=base_url,
+            source=source,
+            js_state=js_state,
+            http_client=http_client,
+            key=key,
+            page=page,
+        )
         if any(_tag_text(v).strip() for v in values):
             return values
         last_values = values
@@ -1340,6 +2627,19 @@ def extract_list(
     reverse = text.startswith("-")
     if reverse:
         text = text[1:].strip()
+    if "@put" in text.lower():
+        text = _process_put_directives(
+            text,
+            node,
+            base_url=base_url,
+            source=source,
+            js_state=js_state,
+            http_client=http_client,
+            key=key,
+            page=page,
+        )
+        if not text.strip():
+            return []
     if (_JS_RE.search(text) or _inline_template_has_js(text)) and not _fallback_precedes_js(text):
         js_result = _extract_js_chain(
             node,
@@ -1381,6 +2681,57 @@ def extract_text(
     """Evaluate a field rule and return a cleaned text value."""
     if not isinstance(rule, str) or not rule.strip():
         return ""
+    if "@put" in rule.lower():
+        rule = _process_put_directives(
+            rule,
+            node,
+            base_url=base_url,
+            source=source,
+            js_state=js_state,
+            http_client=http_client,
+            key=key,
+            page=page,
+        )
+        if not rule.strip():
+            return ""
+    if _inline_template_rule_only(rule):
+        expanded = _expand_inline_rule(
+            rule,
+            node=node,
+            mode="text",
+            base_url=base_url,
+            source=source,
+            js_state=js_state,
+            http_client=http_client,
+            key=key,
+            page=page,
+        )
+        core, pattern, replacement, first_only = _split_cleanup(expanded)
+        value = _clean_text(core)
+        if pattern:
+            value = _clean_text(_apply_cleanup(value, pattern, replacement, first_only))
+        return value
+    if (
+        _inline_template_has_rule(rule)
+        and not _inline_template_attached_to_rule(rule)
+        and not _JS_RE.search(rule)
+    ):
+        # URL/value templates mixing literal text with rule placeholders, e.g.
+        # ``https://host/chapter?id={{$.chapterId}}&book={{$.bookId}}``.
+        # These are common in JSON-backed chapter lists; they are rendered
+        # against the current item rather than fed to a CSS/JSONPath selector.
+        return _render_template(
+            rule,
+            key=key,
+            page=page,
+            charset="",
+            is_url=False,
+            base_url=base_url,
+            source=source,
+            js_state=js_state,
+            http_client=http_client,
+            node=node,
+        ).strip()
     if _fallback_precedes_js(rule):
         last_text = ""
         for alt in rule.split("||"):
@@ -1443,7 +2794,20 @@ def extract_text(
             pieces: list[str] = []
             # evaluate each piece before cleanup
             for piece in core.split("&&"):
-                values = _eval_rule_values(node, piece) if piece.strip() else []
+                values = (
+                    _eval_rule_values(
+                        node,
+                        piece,
+                        base_url=base_url,
+                        source=source,
+                        js_state=js_state,
+                        http_client=http_client,
+                        key=key,
+                        page=page,
+                    )
+                    if piece.strip()
+                    else []
+                )
                 text = ""
                 for value in values:
                     text = _tag_text(value)
@@ -1453,7 +2817,16 @@ def extract_text(
             raw = "".join(pieces)
             value_text = _clean_text(raw)
         else:
-            values = _eval_rule_values(node, core)
+            values = _eval_rule_values(
+                node,
+                core,
+                base_url=base_url,
+                source=source,
+                js_state=js_state,
+                http_client=http_client,
+                key=key,
+                page=page,
+            )
             value_text = ""
             for value in values:
                 text = _tag_text(value)
@@ -1483,6 +2856,36 @@ def extract_texts(
     """Extract every non-empty text value matching *rule*."""
     if not isinstance(rule, str) or not rule.strip():
         return []
+    if "@put" in rule.lower():
+        rule = _process_put_directives(
+            rule,
+            node,
+            base_url=base_url,
+            source=source,
+            js_state=js_state,
+            http_client=http_client,
+            key=key,
+            page=page,
+        )
+        if not rule.strip():
+            return []
+    if _inline_template_rule_only(rule):
+        expanded = _expand_inline_rule(
+            rule,
+            node=node,
+            mode="texts",
+            base_url=base_url,
+            source=source,
+            js_state=js_state,
+            http_client=http_client,
+            key=key,
+            page=page,
+        )
+        core, pattern, replacement, first_only = _split_cleanup(expanded)
+        value = _clean_text(core)
+        if pattern:
+            value = _clean_text(_apply_cleanup(value, pattern, replacement, first_only))
+        return [value] if value else []
     if _fallback_precedes_js(rule):
         last_result: list[str] = []
         for alt in rule.split("||"):
@@ -1540,7 +2943,16 @@ def extract_texts(
             core, pattern, replacement, first_only = _split_cleanup(piece.strip())
             if not core:
                 continue
-            values = _eval_rule_values(node, core)
+            values = _eval_rule_values(
+                node,
+                core,
+                base_url=base_url,
+                source=source,
+                js_state=js_state,
+                http_client=http_client,
+                key=key,
+                page=page,
+            )
             for value in values:
                 text = _clean_text(_tag_text(value))
                 if pattern:
@@ -1564,21 +2976,29 @@ def _request_text(http_client: Any, spec: RequestSpec, *, source_id: str = "") -
         raise ChannelError("缺少 HTTP 客户端", "network_error", "legado")
     headers = dict(spec.headers)
     if hasattr(http_client, "request_text_with_url"):
+        call_kwargs: dict[str, Any] = {
+            "method": spec.method,
+            "body": spec.body,
+            "headers": headers or None,
+            "encoding": spec.charset or None,
+            "channel_id": "legado",
+        }
+        if not spec.follow_redirects:
+            call_kwargs["follow_redirects"] = False
         try:
-            return http_client.request_text_with_url(
-                spec.url,
-                method=spec.method,
-                body=spec.body,
-                headers=headers or None,
-                encoding=spec.charset or None,
-                channel_id="legado",
-            )
+            return http_client.request_text_with_url(spec.url, **call_kwargs)
         except TypeError:
+            if not spec.follow_redirects:
+                raise ChannelError(
+                    "HTTP 客户端不支持 followRedirect 选项", "network_error", "legado"
+                ) from None
             # Custom test double with a narrower signature.
             pass
     if spec.method == "GET" and not spec.body and hasattr(http_client, "get_text"):
         text = http_client.get_text(
-            spec.url, headers=headers or None, encoding=spec.charset or None
+            spec.url,
+            headers=headers or None,
+            encoding=spec.charset or None,
         )
         return str(text), spec.url
     raise ChannelError("HTTP 客户端不支持当前请求方法", "network_error", "legado")
@@ -1630,16 +3050,41 @@ def _resolve_field(
 ) -> str:
     if not rule:
         return ""
-    text = extract_text(
-        root,
-        rule,
-        base_url=base_url,
-        source=source,
-        js_state=js_state,
-        http_client=http_client,
-        key=key,
-        page=page,
+    lower = rule.lower()
+    template_field = (
+        "@get" in lower
+        or "@put" in lower
+        or _inline_template_has_rule(rule)
+        or (
+            _INLINE_TEMPLATE_RE.search(rule) is not None
+            and _inline_template_has_js(rule)
+            and not _inline_template_attached_to_rule(rule)
+        )
     )
+    if template_field and not _JS_RE.search(rule):
+        text = _render_template(
+            rule,
+            key=key,
+            page=page,
+            charset="",
+            is_url=for_url,
+            base_url=base_url,
+            source=source,
+            js_state=js_state,
+            http_client=http_client,
+            node=root,
+        ).strip()
+    else:
+        text = extract_text(
+            root,
+            rule,
+            base_url=base_url,
+            source=source,
+            js_state=js_state,
+            http_client=http_client,
+            key=key,
+            page=page,
+        )
     if for_url:
         return _abs_url(text, base_url)
     return text
@@ -1765,6 +3210,34 @@ def legado_search(
                 intro=intro,
                 latest_chapter=latest,
             )
+            # Auxiliary ruleSearch fields (wordCount, other, ...) are often
+            # used only for side effects such as ``@put:{bid:$.bookId}`` or
+            # ``java.put(...)``.  They must run even though the search result
+            # model does not store those columns, otherwise later detail/TOC
+            # URL templates expand the saved variable as empty.
+            consumed = {
+                "name", "title", "author", "kind", "category",
+                "lastchapter", "latestchapter", "intro", "coverurl",
+                "cover", "bookurl",
+            }
+            for extra_key, extra_rule in rule_search.items():
+                if str(extra_key).lower() in consumed or not isinstance(extra_rule, str):
+                    continue
+                lower_extra = extra_rule.lower()
+                if any(
+                    marker in lower_extra
+                    for marker in (
+                        "@put", "java.put", "source.put", "putvariable",
+                        "setvariable",
+                    )
+                ):
+                    try:
+                        _resolve_field(
+                            item, extra_rule, final_url,
+                            **field_context
+                        )
+                    except Exception:
+                        pass
             results.append((meta, book_url))
     return results
 
@@ -1792,6 +3265,13 @@ def legado_book_info(
     target = _abs_url(book_url, base)
     if not target:
         raise ChannelError(f"无效的书籍地址：{book_url}", "invalid_url")
+    _prepare_book_context(
+        state,
+        source,
+        book_url=target,
+        title=meta.title if meta is not None else "",
+        author=meta.author if meta is not None else "",
+    )
     text, final_url = _fetch(
         http_client, target, base, source=source, js_state=state
     )
@@ -1813,6 +3293,13 @@ def legado_book_info(
         )
         detail_root: Any = None
         for candidate in candidates:
+            if isinstance(candidate, Mapping):
+                # JS ``init`` commonly returns the normalized book object and
+                # sets ``book.tocUrl`` as a side effect.  Field rules in such
+                # sources address object properties (``title``, ``author``,
+                # ``catalogUrl``), not markup.
+                detail_root = dict(candidate)
+                break
             if isinstance(candidate, Tag) or (
                 isinstance(candidate, str) and candidate.strip()
             ):
@@ -1820,6 +3307,15 @@ def legado_book_info(
                 break
         if isinstance(detail_root, str):
             detail_root = _parse_html(detail_root)
+        if isinstance(detail_root, Mapping) and isinstance(getattr(state, "book", None), dict):
+            normalized = detail_root
+            state.book["name"] = str(normalized.get("title") or normalized.get("name") or state.book.get("name") or "")
+            state.book["author"] = str(normalized.get("author") or state.book.get("author") or "")
+            state.book["intro"] = str(normalized.get("desc") or normalized.get("intro") or state.book.get("intro") or "")
+            state.book["bookUrl"] = str(normalized.get("detailedUrl") or state.book.get("bookUrl") or target)
+            toc_value = normalized.get("catalogUrl") or normalized.get("tocUrl")
+            if toc_value:
+                state.book["tocUrl"] = str(toc_value)
         if detail_root is not None:
             root = detail_root
     field_context = dict(source=source, js_state=state, http_client=http_client)
@@ -1869,6 +3365,13 @@ def legado_book_info(
         total_chapters=total or base_meta.total_chapters,
         updated_at=base_meta.updated_at,
     )
+    _prepare_book_context(
+        state,
+        source,
+        book_url=target,
+        title=result.title,
+        author=result.author,
+    )
     return result, toc_url
 
 
@@ -1883,14 +3386,20 @@ def _extract_next_urls(
 ) -> list[str]:
     if not rule:
         return []
-    values = extract_elements(
-        root,
-        rule,
-        base_url=base_url,
-        source=source,
-        js_state=js_state,
-        http_client=http_client,
-    )
+    try:
+        values = extract_elements(
+            root,
+            rule,
+            base_url=base_url,
+            source=source,
+            js_state=js_state,
+            http_client=http_client,
+        )
+    except Exception:
+        # Legado sources commonly assume a "next page" field exists and throw
+        # a JS/null error on the final page.  A failed optional next-page
+        # probe simply means there is no continuation.
+        return []
     urls: list[str] = []
     for value in values:
         text = _clean_text(_tag_text(value))
@@ -2001,6 +3510,15 @@ def legado_toc(
                     updated_at=update_text,
                 )
             )
+            chapter_map = getattr(state, "chapter_map", None)
+            if isinstance(chapter_map, dict):
+                book_ctx = getattr(state, "book", None)
+                chapter_map[str(chapter_url)] = {
+                    "url": str(chapter_url),
+                    "title": str(title or ""),
+                    "index": len(chapters) - 1,
+                    "bookUrl": str(book_ctx.get("bookUrl") or "") if isinstance(book_ctx, dict) else "",
+                }
         if next_rule:
             for url in _extract_next_urls(
                 root,
@@ -2012,6 +3530,16 @@ def legado_toc(
             ):
                 if url not in visited and url not in pending:
                     pending.append(url)
+    book_ctx = getattr(state, "book", None)
+    if isinstance(book_ctx, dict) and _truthy(book_ctx.get("reverseToc")) and chapters:
+        chapters.reverse()
+        chapter_map = getattr(state, "chapter_map", None)
+        for index, chapter in enumerate(chapters):
+            chapter.index = index
+            if isinstance(chapter_map, dict):
+                entry = chapter_map.get(str(chapter.chapter_id))
+                if isinstance(entry, dict):
+                    entry["index"] = index
     return chapters
 
 
@@ -2038,6 +3566,10 @@ def legado_content(
     start = _abs_url(chapter_url, base)
     if not start:
         raise ChannelError(f"无效的章节地址：{chapter_url}", "invalid_url")
+    book_ctx = getattr(state, "book", None)
+    _prepare_chapter_context(
+        state, start, str(book_ctx.get("bookUrl") or "") if isinstance(book_ctx, dict) else ""
+    )
     pending = [start]
     visited: set[str] = set()
     pieces: list[str] = []
@@ -2070,6 +3602,8 @@ def legado_content(
             if content_rule
             else ""
         )
+        if body:
+            body = _html_content_to_text(body)
         if not body and pages_fetched == 1:
             # Some sources leave content empty only for JS-driven sites; keep clear error.
             raise ChannelError("正文规则未匹配到内容", "empty_content")

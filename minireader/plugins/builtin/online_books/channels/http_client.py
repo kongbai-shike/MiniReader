@@ -8,6 +8,7 @@ http/https、响应大小上限、字符集/GB18030 回退解码、统一抛出 
 from __future__ import annotations
 
 import http.client
+import io
 import json
 import re
 import socket
@@ -15,12 +16,50 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+import gzip
+import http.cookiejar
+import zlib
 from typing import Any, Mapping
 
 from .base import ChannelError
 
 DEFAULT_USER_AGENT = "MiniReader/1.0 (+online-books channel client)"
 _CHARSET_RE = re.compile(r"charset\s*=\s*[\"']?([^;\"'\s]+)", re.I)
+_META_CHARSET_RE = re.compile(
+    rb"<meta[^>]+charset\s*=\s*[\"']?\s*([a-zA-Z0-9._-]+)", re.I
+)
+
+
+def _transport_encodings() -> tuple[str, ...]:
+    """Content codings this build can actually decode (optional codecs)."""
+    result = ["gzip", "deflate"]
+    try:
+        import brotli  # type: ignore  # noqa: F401
+        result.append("br")
+    except Exception:
+        pass
+    try:
+        import zstandard  # type: ignore  # noqa: F401
+        result.append("zstd")
+    except Exception:
+        pass
+    return tuple(result)
+
+
+def _decompress_bounded(factory: Any, data: bytes, limit: int | None) -> bytes:
+    chunks: list[bytes] = []
+    total = 0
+    for chunk in factory(data):
+        chunks.append(chunk)
+        total += len(chunk)
+        if limit is not None and total > limit:
+            raise ChannelError(
+                f"响应解压后超过大小上限（{limit} 字节）",
+                "response_too_large",
+                "",
+                {"limit": limit},
+            )
+    return b"".join(chunks)
 
 
 class _HttpOnlyRedirectHandler(urllib.request.HTTPRedirectHandler):
@@ -40,9 +79,99 @@ class _HttpOnlyRedirectHandler(urllib.request.HTTPRedirectHandler):
         return super().redirect_request(req, fp, code, msg, headers, target)
 
 
+class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Expose 3xx responses to callers that need the raw ``Location`` header."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):  # type: ignore[no-untyped-def]
+        return None
+
+
+def _response_headers(headers: Any) -> dict[str, list[str]]:
+    """Return a lowercase, multi-value copy of response headers."""
+    result: dict[str, list[str]] = {}
+    if headers is None:
+        return result
+    try:
+        items = headers.items()
+    except Exception:
+        return result
+    for key, value in items:
+        result.setdefault(str(key).lower(), []).append(str(value))
+    return result
+
+
 def _short_snippet(data: bytes, limit: int = 180) -> str:
     snippet = data[:limit].decode("utf-8", errors="replace")
     return " ".join(snippet.split())[:limit]
+
+
+def _decode_content_encoding(
+    data: bytes, encoding: str, limit: int | None, cid: str
+) -> bytes:
+    """Undo HTTP transfer compression (gzip / deflate) within the size cap."""
+    codings = [part.strip().lower() for part in str(encoding or "").split(",")]
+    for coding in reversed(codings):
+        if not coding or coding == "identity":
+            continue
+        try:
+            if coding in ("gzip", "x-gzip"):
+                with gzip.GzipFile(fileobj=io.BytesIO(data)) as stream:
+                    data = stream.read(limit + 1 if limit is not None else -1)
+            elif coding == "deflate":
+                try:
+                    decoder = zlib.decompressobj()
+                    data = decoder.decompress(data, limit + 1 if limit is not None else 0)
+                    data += decoder.flush()
+                except zlib.error:
+                    decoder = zlib.decompressobj(-zlib.MAX_WBITS)
+                    data = decoder.decompress(data, limit + 1 if limit is not None else 0)
+                    data += decoder.flush()
+            elif coding == "br":
+                try:
+                    import brotli  # type: ignore
+                except Exception as exc:
+                    raise ChannelError(
+                        "当前环境缺少 Brotli 解码库", "invalid_response", cid
+                    ) from exc
+                data = _decompress_bounded(
+                    lambda raw: [brotli.decompress(raw)], data, limit
+                )
+            elif coding in ("zstd", "zstandard"):
+                try:
+                    import zstandard  # type: ignore
+                except Exception as exc:
+                    raise ChannelError(
+                        "当前环境缺少 Zstandard 解码库", "invalid_response", cid
+                    ) from exc
+
+                def _zstd_chunks(raw: bytes) -> Any:
+                    reader = zstandard.ZstdDecompressor().stream_reader(io.BytesIO(raw))
+                    with reader:
+                        while True:
+                            part = reader.read(65536)
+                            if not part:
+                                break
+                            yield part
+
+                data = _decompress_bounded(_zstd_chunks, data, limit)
+            else:
+                raise ChannelError(
+                    f"不支持的响应压缩编码：{coding}", "invalid_response", cid
+                )
+        except ChannelError:
+            raise
+        except (OSError, EOFError, zlib.error) as exc:
+            raise ChannelError(
+                f"响应解压失败（{coding}）：{exc}", "invalid_response", cid
+            ) from exc
+        if limit is not None and len(data) > limit:
+            raise ChannelError(
+                f"响应解压后超过大小上限（{limit} 字节）",
+                "response_too_large",
+                cid,
+                {"limit": limit},
+            )
+    return data
 
 
 def _merge_headers(*sources: Mapping[str, Any] | None) -> dict[str, str]:
@@ -114,9 +243,135 @@ class HttpClient:
             {"User-Agent": str(user_agent or DEFAULT_USER_AGENT), "Accept": "*/*"},
             headers,
         )
-        self._opener = urllib.request.build_opener(_HttpOnlyRedirectHandler())
+        self.cookie_jar = http.cookiejar.CookieJar()
+        self._cookie_processor = urllib.request.HTTPCookieProcessor(self.cookie_jar)
+        self._opener = urllib.request.build_opener(
+            _HttpOnlyRedirectHandler(), self._cookie_processor
+        )
+        self._no_redirect_opener = urllib.request.build_opener(
+            _NoRedirectHandler(), self._cookie_processor
+        )
+
+    # ---- Cookie 容器 ---------------------------------------------------
+    def get_cookies_for_url(self, url: str) -> str:
+        """Return the ``Cookie`` header value applicable to *url*."""
+        try:
+            request = urllib.request.Request(str(url))
+            with self.cookie_jar._cookies_lock:  # type: ignore[attr-defined]
+                self.cookie_jar.add_cookie_header(request)
+            return str(request.get_header("Cookie", "") or "")
+        except Exception:
+            return ""
+
+    def set_cookie(self, url: str, raw_cookie: str) -> None:
+        """Store a raw ``Set-Cookie``/``name=value; ...`` header for *url*."""
+        import http.cookies
+        import email.message
+
+        text = str(raw_cookie or "").strip()
+        if not text:
+            return
+        parsed_url = urllib.parse.urlsplit(str(url))
+        if parsed_url.scheme.lower() not in ("http", "https") or not parsed_url.hostname:
+            raise ChannelError("Cookie 地址仅允许 http/https", "invalid_url", self.channel_id)
+        jar = http.cookies.SimpleCookie()
+        try:
+            jar.load(text)
+        except Exception as exc:
+            raise ChannelError(f"Cookie 格式无效：{exc}", "invalid_argument", self.channel_id) from exc
+        message = email.message.Message()
+        message["Set-Cookie"] = text
+        response = urllib.request.addinfourl(
+            io.BytesIO(b""), message, str(url), 200
+        )
+        request = urllib.request.Request(str(url))
+        with self.cookie_jar._cookies_lock:  # type: ignore[attr-defined]
+            self.cookie_jar.extract_cookies(response, request)
+
+    def remove_cookies(self, url: str | None = None) -> None:
+        """Clear cookies for one URL's host (or all cookies when omitted)."""
+        if url is None:
+            self.cookie_jar.clear()
+            return
+        host = (urllib.parse.urlsplit(str(url)).hostname or "").lower()
+        if not host:
+            return
+        clear = self.cookie_jar.clear
+        with self.cookie_jar._cookies_lock:  # type: ignore[attr-defined]
+            for domain in list(self.cookie_jar._cookies):  # type: ignore[attr-defined]
+                clean = domain.lstrip(".").lower()
+                if host == clean or host.endswith("." + clean):
+                    entries = self.cookie_jar._cookies[domain]  # type: ignore[attr-defined]
+                    for path in list(entries):
+                        bucket = entries[path]
+                        for name in list(bucket):
+                            if bucket[name].domain == domain:
+                                # Keep the CookieJar's internal structures valid:
+                                # clear() operates on domains, so remove below.
+                                pass
+            # CookieJar.clear() supports one domain at a time without raising
+            # for absent domains.
+            for domain in list(self.cookie_jar._cookies):  # type: ignore[attr-defined]
+                clean = domain.lstrip(".").lower()
+                if host == clean or host.endswith("." + clean):
+                    clear(domain)
+
+    def fork(self, channel_id: str = "") -> "HttpClient":
+        """Create an isolated client with the same transport settings."""
+        clone = object.__new__(HttpClient)
+        clone.timeout = self.timeout
+        clone.retries = self.retries
+        clone.backoff = self.backoff
+        clone.max_bytes = self.max_bytes
+        clone.channel_id = str(channel_id or self.channel_id)
+        clone.headers = dict(self.headers)
+        clone.cookie_jar = http.cookiejar.CookieJar()
+        clone._cookie_processor = urllib.request.HTTPCookieProcessor(clone.cookie_jar)
+        clone._opener = urllib.request.build_opener(
+            _HttpOnlyRedirectHandler(), clone._cookie_processor
+        )
+        clone._no_redirect_opener = urllib.request.build_opener(
+            _NoRedirectHandler(), clone._cookie_processor
+        )
+        return clone
 
     # ---- 请求准备 -----------------------------------------------------
+    @staticmethod
+    def _encode_netloc(netloc: str, cid: str) -> str:
+        """Return an ASCII netloc, IDNA-encoding the host and escaping userinfo."""
+        try:
+            netloc.encode("ascii")
+            return netloc
+        except UnicodeEncodeError:
+            pass
+        userinfo = ""
+        hostport = netloc
+        if "@" in netloc:
+            userinfo, hostport = netloc.rsplit("@", 1)
+            userinfo = urllib.parse.quote(
+                userinfo, safe="!$&'()*+,;=-._~:%"
+            ) + "@"
+        if hostport.startswith("["):
+            host, sep, port = hostport.partition("]")
+            host += sep
+        elif ":" in hostport:
+            host, sep, port = hostport.rpartition(":")
+            port = sep + port
+        else:
+            host, port = hostport, ""
+        try:
+            ascii_host = host.encode("idna").decode("ascii")
+        except (UnicodeError, ValueError) as exc:
+            raise ChannelError(
+                f"请求 URL 主机名无效：{host[:160]}", "invalid_url", cid
+            ) from exc
+        return userinfo + ascii_host + port
+
+    @staticmethod
+    def _encode_iri_component(value: str, safe: str) -> str:
+        """Percent-encode spaces, non-ASCII and unsafe characters; keep % escapes."""
+        return urllib.parse.quote(value or "", safe=safe + "%")
+
     def _prepare_url(self, url: str, params: Mapping[str, Any] | None = None) -> str:
         cid = self.channel_id
         if not isinstance(url, str) or not url.strip():
@@ -131,6 +386,22 @@ class HttpClient:
             raise ChannelError(f"不支持的 URL 协议：{shown}，仅允许 http/https", "invalid_url", cid)
         if not parts.hostname:
             raise ChannelError("请求 URL 缺少主机名", "invalid_url", cid)
+        # Legado book sources routinely put Chinese keywords or unescaped
+        # braces/spaces in URLs.  urllib refuses to write a non-ASCII request
+        # line, so normalise the URL (IDNA host, percent-encoded IRI parts)
+        # after stripping the JSON request options that precede this path.
+        parts = parts._replace(
+            netloc=self._encode_netloc(parts.netloc, cid),
+            path=self._encode_iri_component(
+                parts.path, "/:@!$&'()*+,;=-._~"
+            ),
+            query=self._encode_iri_component(
+                parts.query, "/?:@!$&'()*+,;=-._~[]"
+            ),
+            fragment=self._encode_iri_component(
+                parts.fragment, "/?:@!$&'()*+,;=-._~"
+            ),
+        )
         if params is not None:
             if not isinstance(params, Mapping):
                 raise ChannelError("查询参数必须是字典", "invalid_argument", cid)
@@ -203,14 +474,31 @@ class HttpClient:
         call_headers: Mapping[str, Any] | None = None,
         method: str = "GET",
         body: bytes | None = None,
-    ) -> tuple[bytes, str, int, str]:
+        follow_redirects: bool = True,
+    ) -> tuple[bytes, str, int, str, dict[str, list[str]]]:
         attempts = retries + 1
         headers = _merge_headers(self.headers, call_headers)
+        # Only advertise content codings this build can decode.  Optional
+        # Brotli/Zstandard dependencies enable those paths transparently;
+        # without them they are removed from the caller's Accept-Encoding.
+        supported = _transport_encodings()
+        for header_name in list(headers):
+            if header_name.lower() != "accept-encoding":
+                continue
+            codings = [
+                item.strip()
+                for item in str(headers[header_name]).split(",")
+                if item.strip()
+                and item.split(";", 1)[0].strip().lower()
+                in ("", "identity") + supported
+            ]
+            headers[header_name] = ", ".join(codings) if codings else "identity"
         host = urllib.parse.urlsplit(prepared).hostname or ""
         for attempt in range(attempts):
             request = urllib.request.Request(prepared, data=body, headers=headers, method=method)
             try:
-                with self._opener.open(request, timeout=timeout) as response:
+                opener = self._opener if follow_redirects else self._no_redirect_opener
+                with opener.open(request, timeout=timeout) as response:
                     status = int(getattr(response, "status", None) or response.getcode() or 0)
                     response_headers = getattr(response, "headers", None)
                     content_type = ""
@@ -227,6 +515,12 @@ class HttpClient:
                                 cid,
                                 {"limit": limit},
                             )
+                    content_encoding = ""
+                    if response_headers is not None:
+                        content_encoding = str(
+                            response_headers.get("Content-Encoding", "") or ""
+                        )
+                    data = _decode_content_encoding(data, content_encoding, limit, cid)
                     final_url = str(getattr(response, "geturl", lambda: prepared)() or prepared)
                     final_parts = urllib.parse.urlsplit(final_url)
                     if final_parts.scheme.lower() not in ("http", "https") or not final_parts.hostname:
@@ -235,7 +529,13 @@ class HttpClient:
                             "invalid_url",
                             cid,
                         )
-                    return bytes(data), content_type, status, final_url
+                    return (
+                        bytes(data),
+                        content_type,
+                        status,
+                        final_url,
+                        _response_headers(response_headers),
+                    )
             except ChannelError:
                 raise
             except urllib.error.HTTPError as exc:
@@ -243,7 +543,16 @@ class HttpClient:
                 reason = str(getattr(exc, "reason", "") or "").strip()
                 body = b""
                 try:
-                    body = exc.read(512) or b""
+                    if 300 <= status < 400 and not follow_redirects:
+                        body = exc.read() if limit is None else exc.read(limit + 1)
+                        if limit is not None and len(body) > limit:
+                            raise ChannelError(
+                                f"响应超过大小上限（{limit} 字节）",
+                                "response_too_large",
+                                cid,
+                            )
+                    else:
+                        body = exc.read(512) or b""
                 except Exception:
                     body = b""
                 finally:
@@ -251,6 +560,19 @@ class HttpClient:
                         exc.close()
                     except Exception:
                         pass
+                if 300 <= status < 400 and not follow_redirects:
+                    error_headers = getattr(exc, "headers", None)
+                    content_type = ""
+                    if error_headers is not None:
+                        content_type = str(error_headers.get("Content-Type", "") or "")
+                    final_url = str(getattr(exc, "url", "") or prepared)
+                    return (
+                        bytes(body),
+                        content_type,
+                        status,
+                        final_url,
+                        _response_headers(error_headers),
+                    )
                 snippet = _short_snippet(body)  # 只取很短一段便于诊断，不记录请求头/配置
                 message = f"HTTP {status} {reason}".strip()
                 if snippet:
@@ -322,7 +644,8 @@ class HttpClient:
         headers: Mapping[str, Any] | None = None,
         method: str = "GET",
         body: bytes | None = None,
-    ) -> tuple[bytes, str, int, str]:
+        follow_redirects: bool = True,
+    ) -> tuple[bytes, str, int, str, dict[str, list[str]]]:
         timeout_value, retries_value, limit, cid = self._resolve_options(
             timeout, retries, max_bytes, channel_id
         )
@@ -336,6 +659,7 @@ class HttpClient:
             call_headers=headers,
             method=method,
             body=body,
+            follow_redirects=follow_redirects,
         )
 
     # ---- 解码 ---------------------------------------------------------
@@ -355,7 +679,13 @@ class HttpClient:
         match = _CHARSET_RE.search(content_type or "")
         if match:
             candidates.append(match.group(1).strip())
-        candidates.extend(["utf-8-sig", "utf-8", "gb18030"])
+        meta = _META_CHARSET_RE.search(data[:8192])
+        if meta:
+            try:
+                candidates.append(meta.group(1).decode("ascii", errors="ignore"))
+            except Exception:
+                pass
+        candidates.extend(["utf-8-sig", "utf-8"])
         seen: set[str] = set()
         for candidate in candidates:
             key = candidate.lower()
@@ -367,6 +697,27 @@ class HttpClient:
             except (UnicodeDecodeError, LookupError):
                 continue
             return text.lstrip("\ufeff")
+        # Statistical fallback for legacy Chinese pages with no declaration
+        # or a wrong declaration.  Only trust a high-confidence result;
+        # otherwise the deterministic gb18030/UTF-8 fallbacks above apply.
+        try:
+            import charset_normalizer  # type: ignore
+
+            best = charset_normalizer.from_bytes(data).best()
+            if best is not None and best.encoding:
+                name = str(best.encoding)
+                coherence = float(getattr(best, "percent_coherence", 0.0) or 0.0)
+                chaos = float(getattr(best, "percent_chaos", 1.0) or 0.0)
+                if coherence >= 60.0 and chaos <= 20.0 and name.lower().replace("_", "-") in (
+                    "gb18030", "gbk", "gb2312", "big5", "utf-8", "utf-16",
+                ):
+                    return str(best).lstrip("\ufeff")
+        except Exception:
+            pass
+        try:
+            return data.decode("gb18030", errors=errors).lstrip("\ufeff")
+        except (UnicodeDecodeError, LookupError):
+            pass
         return data.decode("utf-8", errors="replace")
 
     # ---- 公开接口 -----------------------------------------------------
@@ -381,7 +732,7 @@ class HttpClient:
         channel_id: str | None = None,
         headers: Mapping[str, Any] | None = None,
     ) -> bytes:
-        data, _content_type, _status, _final_url = self._request_raw(
+        data, _content_type, _status, _final_url, _headers = self._request_raw(
             url,
             params,
             timeout=timeout,
@@ -405,7 +756,7 @@ class HttpClient:
         encoding: str | None = None,
         errors: str = "strict",
     ) -> str:
-        data, content_type, _status, _final_url = self._request_raw(
+        data, content_type, _status, _final_url, _headers = self._request_raw(
             url,
             params,
             timeout=timeout,
@@ -428,7 +779,7 @@ class HttpClient:
         headers: Mapping[str, Any] | None = None,
         encoding: str | None = None,
     ) -> Any:
-        data, content_type, _status, _final_url = self._request_raw(
+        data, content_type, _status, _final_url, _headers = self._request_raw(
             url,
             params,
             timeout=timeout,
@@ -503,10 +854,11 @@ class HttpClient:
         max_bytes: int | None = None,
         channel_id: str | None = None,
         encoding: str | None = None,
+        follow_redirects: bool = True,
     ) -> tuple[bytes, str]:
         method = str(method or "GET").upper()
         raw_body = self._body_bytes(body, encoding)
-        data, _ct, _status, final_url = self._request_raw(
+        data, _ct, _status, final_url, _headers = self._request_raw(
             url,
             params,
             timeout=timeout,
@@ -516,6 +868,7 @@ class HttpClient:
             headers=headers,
             method=method,
             body=raw_body,
+            follow_redirects=follow_redirects,
         )
         return data, final_url
 
@@ -533,6 +886,7 @@ class HttpClient:
         channel_id: str | None = None,
         encoding: str | None = None,
         errors: str = "strict",
+        follow_redirects: bool = True,
     ) -> str:
         text, _final_url = self.request_text_with_url(
             url,
@@ -546,6 +900,7 @@ class HttpClient:
             channel_id=channel_id,
             encoding=encoding,
             errors=errors,
+            follow_redirects=follow_redirects,
         )
         return text
 
@@ -563,10 +918,11 @@ class HttpClient:
         channel_id: str | None = None,
         encoding: str | None = None,
         errors: str = "strict",
+        follow_redirects: bool = True,
     ) -> tuple[str, str]:
         method = str(method or "GET").upper()
         raw_body = self._body_bytes(body, encoding)
-        data, content_type, _status, final_url = self._request_raw(
+        data, content_type, _status, final_url, _headers = self._request_raw(
             url,
             params,
             timeout=timeout,
@@ -576,9 +932,57 @@ class HttpClient:
             headers=headers,
             method=method,
             body=raw_body,
+            follow_redirects=follow_redirects,
         )
         text = self._decode_text(data, content_type, encoding=encoding, errors=errors)
         return text, final_url
+
+    def request_response(
+        self,
+        url: str,
+        *,
+        method: str = "GET",
+        body: Any = None,
+        params: Mapping[str, Any] | None = None,
+        headers: Mapping[str, Any] | None = None,
+        timeout: float | None = None,
+        retries: int | None = None,
+        max_bytes: int | None = None,
+        channel_id: str | None = None,
+        encoding: str | None = None,
+        errors: str = "replace",
+        follow_redirects: bool = True,
+    ) -> dict[str, Any]:
+        """Perform a request and keep status, final URL and response headers.
+
+        Legado's ``java.get``/``Response.headers`` need the raw 3xx response to
+        discover a redirect target.  The regular ``get_*`` helpers still follow
+        redirects and return only decoded content.
+        """
+        method_text = str(method or "GET").upper()
+        raw_body = self._body_bytes(body, encoding)
+        data, content_type, status, final_url, response_headers = self._request_raw(
+            url,
+            params,
+            timeout=timeout,
+            retries=retries,
+            max_bytes=max_bytes,
+            channel_id=channel_id,
+            headers=headers,
+            method=method_text,
+            body=raw_body,
+            follow_redirects=follow_redirects,
+        )
+        return {
+            "body": self._decode_text(data, content_type, encoding=encoding, errors=errors),
+            "url": final_url,
+            "final_url": final_url,
+            "status": status,
+            "status_code": status,
+            "headers": response_headers,
+            "content_type": content_type,
+            "bytes": data,
+        }
 
 
 HTTPClient = HttpClient

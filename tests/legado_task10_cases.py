@@ -965,6 +965,47 @@ class LegadoBulkWidgetTests(_PluginCase):
             self.assertEqual(widget.export_selected(path="ignored.json"), "")
             release.set()
 
+    def test_batch_keyword_input_is_wired_and_explicit_argument_wins(self) -> None:
+        widget = self.widget
+        field = widget.batch_test_keyword_input
+        self.assertEqual(field.objectName(), "LegadoBatchTestKeywordInput")
+        self.assertEqual(
+            field.placeholderText(),
+            "批量关键词（留空用源自带或“测试”，推荐：我）",
+        )
+        self.assertTrue(field.isClearButtonEnabled())
+        with _local_legado_server() as (base, _server):
+            self.import_sources([_local_source(base, "关键词本地源")], default_enabled=True)
+            widget.reload_sources()
+            self._pump()
+            checked = self._check_names(["关键词本地源"])
+            self.assertEqual(len(checked), 1)
+            seen: list[str | None] = []
+            original = self.adapter._test_source_impl
+
+            def spy(sid, keyword, *, persist=True):
+                seen.append(keyword)
+                return original(sid, keyword, persist=persist)
+
+            with mock.patch.object(self.adapter, "_test_source_impl", side_effect=spy):
+                field.setText(" 三体 ")
+                widget.batch_test_btn.click()
+                self._wait(
+                    lambda: not widget._batch_running and not widget._threads,
+                    timeout=8,
+                    msg="keyword batch completion",
+                )
+                self.assertEqual(seen[-1], "三体")
+
+                field.clear()
+                widget.start_batch_test(checked, keyword="显式参数")
+                self._wait(
+                    lambda: not widget._batch_running and not widget._threads,
+                    timeout=8,
+                    msg="explicit keyword batch completion",
+                )
+                self.assertEqual(seen[-1], "显式参数")
+
 
 if __name__ == "__main__":
     unittest.main()
