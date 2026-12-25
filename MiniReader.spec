@@ -18,9 +18,13 @@
 
 import importlib.util
 import os
+import sys
 from pathlib import Path
 
 ROOT = Path(SPECPATH).resolve()
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+from tools import build_profiles as _build_profiles
 
 ONEFILE = os.environ.get("MR_ONEFILE", "") not in ("", "0", "false", "False", "no")
 CONSOLE = os.environ.get("MR_CONSOLE", "") not in ("", "0", "false", "False", "no")
@@ -34,6 +38,13 @@ USE_PYSIDE6 = (
     _REQ_BINDING != "pyqt5"
     and importlib.util.find_spec("PySide6") is not None
 )
+# lite = local-only; standard = online_books (no WebEngine); full = everything.
+# An explicit invalid value fails the build instead of silently shipping a
+# bundle with missing plugins.
+try:
+    PROFILE = _build_profiles.normalize_profile(os.environ.get("MR_PROFILE"))
+except ValueError as _profile_error:
+    raise SystemExit(str(_profile_error))
 
 ICON = ROOT / "assets" / "minireader.ico"
 VERSION_FILE = ROOT / "build" / "version_info.txt"
@@ -77,6 +88,7 @@ _OTHER_BINDINGS = (
 
 EXCLUDES = [
     *_OTHER_BINDINGS,
+    *_build_profiles.profile_excludes(PROFILE, use_pyside6=USE_PYSIDE6),
     # --- 用不到的标准库 / 打包工具链 ---
     "tkinter",                  # 本项目是 Qt 程序，但很多环境下 tkinter 会被捎带进来
     "unittest",                 # 测试从源码跑，不进 exe
@@ -238,6 +250,13 @@ _QT = "PyQt5/Qt5/"
 
 def _wanted(dest: str) -> bool:
     """这个打包条目要不要留下。dest 是包内路径（正斜杠）。"""
+    if USE_PYSIDE6:
+        return _build_profiles.pyside6_wanted(
+            dest,
+            PROFILE,
+            drop_software_opengl=DROP_SOFTWARE_OPENGL,
+            keep_angle=KEEP_ANGLE,
+        )
     if dest.startswith(_QT + "qml/") or dest.startswith(_QT + "translations/"):
         # QML 全用不到。translations 也用不到：程序里没有任何 QTranslator，
         # Qt 不会自动加载 .qm（QColorDialog / QFileDialog 的按钮本来就是英文的，
@@ -277,28 +296,46 @@ def _trim(entries, what: str):
 # ---------------------------------------------------------------------------
 BUILTIN_PLUGINS = ROOT / "minireader" / "plugins" / "builtin"
 _DATAS = [(str(ICON), "assets")]
-if BUILTIN_PLUGINS.is_dir():
-    _DATAS.append((str(BUILTIN_PLUGINS), "minireader/plugins/builtin"))
+for _builtin_name in _build_profiles.plugin_names(PROFILE):
+    _builtin_path = BUILTIN_PLUGINS / _builtin_name
+    if _builtin_path.is_dir():
+        _DATAS.append(
+            (str(_builtin_path), f"minireader/plugins/builtin/{_builtin_name}")
+        )
 
 _HIDDENIMPORTS = [
     "PySide6.QtNetwork" if USE_PYSIDE6 else "PyQt5.QtNetwork",
+]
+_ONLINE_BOOKS_UI_IMPORTS = (
     "minireader.plugins.builtin.online_books.ui.online_books_dialog",
     "minireader.plugins.builtin.online_books.ui.legado_sources_widget",
     "minireader.plugins.builtin.online_books.ui.legado_login_dialog",
+)
+_WEB_READER_UI_IMPORTS = (
     "minireader.plugins.builtin.web_reader.ui.web_reader_dialog",
+)
+if _build_profiles.online_runtime_enabled(PROFILE):
+    _HIDDENIMPORTS.extend(_ONLINE_BOOKS_UI_IMPORTS)
+if _build_profiles.web_reader_enabled(PROFILE):
+    _HIDDENIMPORTS.extend(_WEB_READER_UI_IMPORTS)
+if _build_profiles.online_runtime_enabled(PROFILE):
     # Legado 规则引擎在纯 Python 插件里延迟导入这些解析库；显式声明，确保
     # 打包后的 exe 内动态加载的书源也能解析 HTML/XML。
-    "bs4",
-    "soupsieve",
-    "lxml",
-    "lxml.html",
-    "lxml.etree",
-]
+    _HIDDENIMPORTS.extend([
+        "bs4",
+        "soupsieve",
+        "lxml",
+        "lxml.html",
+        "lxml.etree",
+    ])
 _BINARIES = []
 # Legado 的 JS 规则由可选的 V8 运行时执行。py_mini_racer 的扩展与 ICU 数据
 # 都不是普通 Python 模块，PyInstaller 的静态分析看不到，必须显式收集；未安装
 # 时保持可选依赖语义，不阻止最小打包。
-if importlib.util.find_spec("py_mini_racer") is not None:
+if (
+    _build_profiles.online_runtime_enabled(PROFILE)
+    and importlib.util.find_spec("py_mini_racer") is not None
+):
     from PyInstaller.utils.hooks import collect_data_files, collect_dynamic_libs
 
     _HIDDENIMPORTS.append("py_mini_racer")
@@ -310,16 +347,21 @@ if importlib.util.find_spec("py_mini_racer") is not None:
 # dictionary; its data file must live beside the module in the frozen app.
 from PyInstaller.utils.hooks import collect_data_files, collect_dynamic_libs
 
-for _optional_name in ("Crypto", "brotli", "zstandard", "charset_normalizer"):
-    if importlib.util.find_spec(_optional_name) is not None:
-        _HIDDENIMPORTS.append(_optional_name)
-        _DATAS.extend(collect_data_files(_optional_name))
-if importlib.util.find_spec("Crypto") is not None:
-    _BINARIES.extend(collect_dynamic_libs("Crypto"))
-if importlib.util.find_spec("zhconv") is not None:
-    _HIDDENIMPORTS.append("zhconv")
-    _DATAS.extend(collect_data_files("zhconv", include_py_files=True))
-if USE_PYSIDE6 and importlib.util.find_spec("PySide6.QtWebEngineWidgets") is not None:
+if _build_profiles.online_runtime_enabled(PROFILE):
+    for _optional_name in ("Crypto", "brotli", "zstandard", "charset_normalizer"):
+        if importlib.util.find_spec(_optional_name) is not None:
+            _HIDDENIMPORTS.append(_optional_name)
+            _DATAS.extend(collect_data_files(_optional_name))
+    if importlib.util.find_spec("Crypto") is not None:
+        _BINARIES.extend(collect_dynamic_libs("Crypto"))
+    if importlib.util.find_spec("zhconv") is not None:
+        _HIDDENIMPORTS.append("zhconv")
+        _DATAS.extend(collect_data_files("zhconv", include_py_files=True))
+if (
+    USE_PYSIDE6
+    and _build_profiles.web_reader_enabled(PROFILE)
+    and importlib.util.find_spec("PySide6.QtWebEngineWidgets") is not None
+):
     _HIDDENIMPORTS.extend([
         "PySide6.QtWebEngineWidgets",
         "PySide6.QtWebEngineCore",
