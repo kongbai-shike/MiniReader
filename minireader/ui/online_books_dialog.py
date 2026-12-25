@@ -174,6 +174,15 @@ class OnlineBooksDialog(QWidget):
         self._channel_populating = False
         self._channel_busy = False
 
+        # ---- explore state
+        self._explore_sources: list[dict[str, str]] = []
+        self._explore_categories: list[dict[str, Any]] = []
+        self._explore_results: list[OnlineBookMeta] = []
+        self._explore_source_id = ""
+        self._explore_active_category: dict[str, Any] | None = None
+        self._explore_page = 1
+        self._explore_busy = False
+
         self._build_ui()
         self.apply_theme()
 
@@ -218,6 +227,7 @@ class OnlineBooksDialog(QWidget):
         self.shelf_status_label = self._make_status_label("ShelfStatusLabel")
         self.history_status_label = self._make_status_label("HistoryStatusLabel")
         self.channel_status_label = self._make_status_label("ChannelStatusLabel")
+        self.explore_status_label = self._make_status_label("ExploreStatusLabel")
         self.search_status_label.setText("输入关键词并选择渠道后开始搜索。")
 
         self.tabs = QTabWidget()
@@ -229,11 +239,13 @@ class OnlineBooksDialog(QWidget):
         self.history_page = self._build_history_page()
         self.channels_page = self._build_channels_page()
         self.legado_page = LegadoSourcesWidget(self.plugin)
+        self.explore_page = self._build_explore_page()
         self.tabs.addTab(self.search_page, "搜索与发现")
         self.tabs.addTab(self.shelf_page, "在线书架")
         self.tabs.addTab(self.history_page, "阅读历史")
         self.tabs.addTab(self.channels_page, "渠道管理")
         self.tabs.addTab(self.legado_page, "Legado 书源")
+        self.tabs.addTab(self.explore_page, "发现")
         self.legado_page.sourcesChanged.connect(self._on_legado_sources_changed)
         self.tabs.currentChanged.connect(self._on_tab_changed)
 
@@ -537,6 +549,91 @@ class OnlineBooksDialog(QWidget):
         outer.addWidget(self.channel_scroll, 1)
         return page
 
+    def _build_explore_page(self) -> QWidget:
+        """Build the sixth tab: source discovery, paging and lightweight actions."""
+        page = QWidget()
+        page.setObjectName("ExplorePage")
+        layout = QVBoxLayout(page)
+        layout.setContentsMargins(12, 10, 12, 10)
+        layout.setSpacing(8)
+
+        hint = QLabel("选择已启用且支持发现的书源，再选择分类浏览；结果可查看详情、加入书架或直接阅读。")
+        hint.setObjectName("MutedText")
+        hint.setWordWrap(True)
+        layout.addWidget(hint)
+
+        source_row = QHBoxLayout()
+        source_row.setSpacing(8)
+        source_row.addWidget(QLabel("发现书源"))
+        self.explore_source_combo = QComboBox()
+        self.explore_source_combo.setObjectName("ExploreSourceCombo")
+        self.explore_source_combo.currentIndexChanged.connect(self._on_explore_source_changed)
+        source_row.addWidget(self.explore_source_combo, 1)
+        self.explore_refresh_btn = self._button("刷新书源", name="ExploreRefreshSourcesButton")
+        self.explore_refresh_btn.clicked.connect(self._on_explore_refresh_sources)
+        source_row.addWidget(self.explore_refresh_btn)
+        layout.addLayout(source_row)
+
+        columns = QHBoxLayout()
+        columns.setSpacing(10)
+
+        category_column = QVBoxLayout()
+        category_column.setSpacing(5)
+        category_column.addWidget(QLabel("分类"))
+        self.explore_category_list = QListWidget()
+        self.explore_category_list.setObjectName("ExploreCategoryList")
+        self.explore_category_list.setMaximumHeight(150)
+        self.explore_category_list.itemClicked.connect(self._on_explore_category_clicked)
+        self.explore_category_list.itemActivated.connect(self._on_explore_category_clicked)
+        category_column.addWidget(self.explore_category_list)
+        columns.addLayout(category_column, 1)
+
+        results_column = QVBoxLayout()
+        results_column.setSpacing(5)
+        results_column.addWidget(QLabel("发现结果"))
+        self.explore_results_list = QListWidget()
+        self.explore_results_list.setObjectName("ExploreResultsList")
+        self.explore_results_list.currentRowChanged.connect(self._on_explore_result_changed)
+        results_column.addWidget(self.explore_results_list, 1)
+
+        pager = QHBoxLayout()
+        pager.setSpacing(8)
+        self.explore_prev_btn = self._button("上一页", name="ExplorePrevButton")
+        self.explore_next_btn = self._button("下一页", name="ExploreNextButton")
+        self.explore_prev_btn.clicked.connect(self._on_explore_prev_page)
+        self.explore_next_btn.clicked.connect(self._on_explore_next_page)
+        self.explore_page_label = QLabel("第 1 页")
+        self.explore_page_label.setObjectName("ExplorePageLabel")
+        pager.addWidget(self.explore_prev_btn)
+        pager.addWidget(self.explore_page_label)
+        pager.addWidget(self.explore_next_btn)
+        pager.addStretch(1)
+        results_column.addLayout(pager)
+        columns.addLayout(results_column, 2)
+        layout.addLayout(columns, 1)
+
+        actions = QHBoxLayout()
+        actions.setSpacing(8)
+        self.explore_detail_btn = self._button("查看详情", name="ExploreDetailButton")
+        self.explore_shelf_btn = self._button("加入书架", name="ExploreShelfButton")
+        self.explore_read_btn = self._button("开始阅读", primary=True, name="ExploreReadButton")
+        self.explore_detail_btn.clicked.connect(self._on_explore_detail)
+        self.explore_shelf_btn.clicked.connect(self._on_explore_add_shelf)
+        self.explore_read_btn.clicked.connect(self._on_explore_read)
+        actions.addWidget(self.explore_detail_btn)
+        actions.addWidget(self.explore_shelf_btn)
+        actions.addWidget(self.explore_read_btn)
+        actions.addStretch(1)
+        layout.addLayout(actions)
+        layout.addWidget(self.explore_status_label)
+        # Convenience aliases for integrations and UI tests.
+        self.explore_sources_combo = self.explore_source_combo
+        self.explore_refresh_sources_btn = self.explore_refresh_btn
+        self.explore_categories_list = self.explore_category_list
+        self.explore_add_shelf_btn = self.explore_shelf_btn
+        self._update_explore_buttons()
+        return page
+
     # =============================================================== styling
     def apply_theme(self) -> None:
         """Re-apply the dialog stylesheet from the host's active theme palette."""
@@ -745,6 +842,7 @@ class OnlineBooksDialog(QWidget):
             self.history_status_label,
             self.channel_status_label,
             self.legado_page.status_label,
+            self.explore_status_label,
         )
         if 0 <= index < len(labels):
             return labels[index]
@@ -872,6 +970,8 @@ class OnlineBooksDialog(QWidget):
             self._refresh_channels()
         elif index == 4:
             self.legado_page.refresh_sources()
+        elif index == 5:
+            self._refresh_explore_sources()
         elif index == 0:
             self._refresh_search_channels()
 
@@ -881,6 +981,8 @@ class OnlineBooksDialog(QWidget):
             return
         self._refresh_search_channels()
         self._refresh_channels()
+        if not self._closed and hasattr(self, "explore_source_combo"):
+            self._refresh_explore_sources()
 
     # =============================================================== search
     def _channel_info_map(self) -> dict[str, Any]:
@@ -1383,9 +1485,11 @@ class OnlineBooksDialog(QWidget):
         self._update_detail_buttons()
         self._update_shelf_buttons()
         self._update_history_buttons()
+        self._update_explore_buttons()
         status_label = (
             self.detail_status_label if source == "detail"
             else self.shelf_status_label if source == "shelf"
+            else self.explore_status_label if source == "explore"
             else self.history_status_label
         )
         self._set_status(status_label, f"正在打开《{meta.title or meta.remote_id}》…")
@@ -1414,12 +1518,14 @@ class OnlineBooksDialog(QWidget):
                 self._update_detail_buttons()
                 self._update_shelf_buttons()
                 self._update_history_buttons()
+                self._update_explore_buttons()
                 return
             # The book is now handed to the host reader; release the floating
             # online window so it never covers the page being read.
             self._update_detail_buttons()
             self._update_shelf_buttons()
             self._update_history_buttons()
+            self._update_explore_buttons()
             self.close()
 
         def failed(message: str) -> None:
@@ -1428,6 +1534,7 @@ class OnlineBooksDialog(QWidget):
             self._update_detail_buttons()
             self._update_shelf_buttons()
             self._update_history_buttons()
+            self._update_explore_buttons()
 
         self._start_task("open", work, done, failed)
 
@@ -2010,6 +2117,285 @@ class OnlineBooksDialog(QWidget):
             self._set_status(self.channel_status_label, f"刷新渠道列表失败：{message}", error=True)
 
         self._start_task("channel_refresh", work, done, failed)
+
+    # ============================================================== explore
+    def _explore_api(self, name: str) -> Callable[..., Any]:
+        fn = getattr(self.plugin, name, None)
+        if not callable(fn):
+            raise RuntimeError("当前阅读插件不支持 Legado 书源发现。")
+        return fn
+
+    def _set_explore_message(self, text: str, *, error: bool = False) -> None:
+        self._set_status(self.explore_status_label, text, error=error)
+
+    def _selected_explore_meta(self) -> OnlineBookMeta | None:
+        row = self.explore_results_list.currentRow()
+        if row < 0 or row >= len(self._explore_results):
+            return None
+        return self._explore_results[row]
+
+    def _update_explore_buttons(self) -> None:
+        if not hasattr(self, "explore_detail_btn"):
+            return
+        selected = self._selected_explore_meta() is not None
+        busy = bool(self._explore_busy or getattr(self, "_opening", False))
+        self.explore_detail_btn.setEnabled(selected and not busy)
+        self.explore_shelf_btn.setEnabled(selected and not busy)
+        self.explore_read_btn.setEnabled(selected and not busy)
+        self.explore_prev_btn.setEnabled(
+            not busy and self._explore_page > 1 and bool(self._explore_results)
+        )
+        self.explore_next_btn.setEnabled(not busy and bool(self._explore_results))
+
+    def _clear_explore_results(self) -> None:
+        self._explore_results = []
+        self.explore_results_list.clear()
+        self._update_explore_buttons()
+
+    def _refresh_explore_sources(self) -> None:
+        if self._closed:
+            return
+        previous = self._explore_source_id
+        self._set_explore_message("正在加载可用的发现书源…")
+
+        def work() -> Any:
+            return self._explore_api("list_legado_explore_sources")() or []
+
+        def done(result: Any) -> None:
+            if self._closed:
+                return
+            rows: list[dict[str, str]] = []
+            try:
+                for raw in list(result or []):
+                    sid = str(_rec_get(raw, "source_id", "") or _rec_get(raw, "id", "") or "")
+                    name = str(_rec_get(raw, "name", "") or sid)
+                    if sid:
+                        rows.append({"source_id": sid, "name": name})
+            except Exception as exc:  # noqa: BLE001
+                self._set_explore_message(f"解析发现书源失败：{exc}", error=True)
+                return
+            self._explore_sources = rows
+            self.explore_source_combo.blockSignals(True)
+            try:
+                self.explore_source_combo.clear()
+                for row in rows:
+                    self.explore_source_combo.addItem(row["name"], row["source_id"])
+                ids = [row["source_id"] for row in rows]
+                target = previous if previous in ids else (ids[0] if ids else "")
+                if target:
+                    index = self.explore_source_combo.findData(target)
+                    if index >= 0:
+                        self.explore_source_combo.setCurrentIndex(index)
+            finally:
+                self.explore_source_combo.blockSignals(False)
+            if target:
+                self._explore_source_id = target
+                self._load_explore_categories(target)
+            else:
+                self._explore_source_id = ""
+                self._explore_active_category = None
+                self._explore_page = 1
+                self._explore_busy = False
+                self._explore_categories = []
+                self.explore_category_list.clear()
+                self._clear_explore_results()
+                self.explore_page_label.setText("第 1 页")
+                self._set_explore_message("没有可用的发现书源；请先在 Legado 书源中启用带 exploreUrl 的规则。")
+
+        def failed(message: str) -> None:
+            if self._closed:
+                return
+            self._set_explore_message(f"加载发现书源失败：{message}", error=True)
+
+        self._start_task("explore_sources", work, done, failed)
+
+    def _on_explore_refresh_sources(self) -> None:
+        self._refresh_explore_sources()
+
+    def _on_explore_source_changed(self, index: int) -> None:
+        if self._closed:
+            return
+        sid = str(self.explore_source_combo.itemData(index) or "") if index >= 0 else ""
+        self._explore_source_id = sid
+        self._explore_active_category = None
+        self._explore_page = 1
+        self._explore_busy = False
+        self._explore_categories = []
+        self.explore_category_list.clear()
+        self._clear_explore_results()
+        self.explore_page_label.setText("第 1 页")
+        if sid:
+            self._load_explore_categories(sid)
+
+    def _load_explore_categories(self, source_id: str) -> None:
+        if self._closed or not source_id:
+            return
+        self._set_explore_message("正在加载发现分类…")
+
+        def work() -> Any:
+            return self._explore_api("get_legado_explore_categories")(source_id) or []
+
+        def done(result: Any) -> None:
+            if self._closed or source_id != self._explore_source_id:
+                return
+            rows: list[dict[str, Any]] = []
+            try:
+                for raw in list(result or []):
+                    title = str(_rec_get(raw, "title", "") or _rec_get(raw, "name", "") or "")
+                    url = str(_rec_get(raw, "url", "") or "")
+                    if not title and not url:
+                        continue
+                    rows.append(
+                        {
+                            "title": title,
+                            "url": url,
+                            "is_header": bool(_rec_get(raw, "is_header", False)) or not url,
+                            "style": dict(_rec_get(raw, "style", {}) or {}),
+                        }
+                    )
+            except Exception as exc:  # noqa: BLE001
+                self._set_explore_message(f"解析发现分类失败：{exc}", error=True)
+                return
+            self._explore_categories = rows
+            self.explore_category_list.clear()
+            for row in rows:
+                item = QListWidgetItem(row["title"] or "分组")
+                if row["is_header"] or not row["url"]:
+                    # Group headings stay visible as separators but cannot be explored.
+                    item.setFlags(Qt.NoItemFlags)
+                self.explore_category_list.addItem(item)
+            if rows:
+                self._set_explore_message(f"已加载 {len(rows)} 个分类，选择非标题项开始发现。")
+            else:
+                self._set_explore_message("当前书源没有可用的发现分类。")
+
+        def failed(message: str) -> None:
+            if self._closed or source_id != self._explore_source_id:
+                return
+            self._explore_categories = []
+            self.explore_category_list.clear()
+            self._set_explore_message(f"加载发现分类失败：{message}", error=True)
+
+        self._start_task("explore_categories", work, done, failed)
+
+    def _on_explore_category_clicked(self, item: QListWidgetItem) -> None:
+        if self._closed:
+            return
+        row = self.explore_category_list.row(item)
+        if row < 0 or row >= len(self._explore_categories):
+            return
+        category = self._explore_categories[row]
+        if category.get("is_header") or not str(category.get("url") or "").strip():
+            return
+        self._explore_active_category = category
+        self._explore_page = 1
+        self._load_explore_results()
+
+    def _load_explore_results(self) -> None:
+        if self._closed or self._explore_active_category is None:
+            return
+        sid = self._explore_source_id
+        category = self._explore_active_category
+        category_url = str(category.get("url") or "")
+        title = str(category.get("title") or "分类")
+        target_page = max(1, int(self._explore_page))
+        self._explore_busy = True
+        self._clear_explore_results()
+        self._update_explore_buttons()
+        self._set_explore_message(f"正在加载「{title}」第 {target_page} 页…")
+
+        def work() -> Any:
+            return self._explore_api("explore_legado_source")(
+                sid, category_url, page=target_page
+            ) or []
+
+        def done(result: Any) -> None:
+            if self._closed:
+                return
+            if sid != self._explore_source_id or self._explore_active_category is not category:
+                return
+            self._explore_busy = False
+            metas: list[OnlineBookMeta] = []
+            try:
+                for raw in list(result or []):
+                    if isinstance(raw, OnlineBookMeta):
+                        metas.append(raw)
+                    else:
+                        metas.append(OnlineBookMeta.from_dict(dict(raw)))
+            except Exception as exc:  # noqa: BLE001
+                self._clear_explore_results()
+                self._set_explore_message(f"解析发现结果失败：{exc}", error=True)
+                return
+            self._explore_results = metas
+            self._explore_page = target_page
+            self.explore_page_label.setText(f"第 {self._explore_page} 页")
+            self.explore_results_list.clear()
+            for meta in metas:
+                label = meta.title or meta.remote_id or "（无标题）"
+                author = f" · {meta.author}" if meta.author else ""
+                self.explore_results_list.addItem(f"{label}{author}")
+            if metas:
+                self._set_explore_message(f"第 {target_page} 页找到 {len(metas)} 本图书。")
+            else:
+                self._set_explore_message("当前分类没有发现结果，可尝试返回上一页或换一个分类。")
+            self._update_explore_buttons()
+
+        def failed(message: str) -> None:
+            if self._closed:
+                return
+            if sid != self._explore_source_id or self._explore_active_category is not category:
+                return
+            self._explore_busy = False
+            self._clear_explore_results()
+            self._set_explore_message(f"浏览发现分类失败：{message}", error=True)
+            self._update_explore_buttons()
+
+        self._start_task("explore_results", work, done, failed)
+
+    def _on_explore_prev_page(self) -> None:
+        if self._closed or self._explore_busy or self._explore_page <= 1:
+            return
+        self._explore_page -= 1
+        self._load_explore_results()
+
+    def _on_explore_next_page(self) -> None:
+        if self._closed or self._explore_busy or not self._explore_results:
+            return
+        self._explore_page += 1
+        self._load_explore_results()
+
+    def _on_explore_result_changed(self, _row: int) -> None:
+        self._update_explore_buttons()
+
+    def _on_explore_detail(self) -> None:
+        meta = self._selected_explore_meta()
+        if meta is None or self._explore_busy or getattr(self, "_opening", False):
+            return
+        index = self.tabs.indexOf(self.search_page)
+        if index >= 0:
+            self.tabs.setCurrentIndex(index)
+        self._request_detail(meta)
+
+    def _on_explore_add_shelf(self) -> None:
+        meta = self._selected_explore_meta()
+        if meta is None or self._explore_busy:
+            return
+        try:
+            added = bool(self.plugin.add_to_shelf(meta))
+        except Exception as exc:  # noqa: BLE001
+            self._set_explore_message(f"加入书架失败：{exc}", error=True)
+            return
+        if added:
+            self._set_explore_message(f"已将《{meta.title or meta.remote_id}》加入在线书架。")
+            self._refresh_shelf()
+        else:
+            self._set_explore_message(f"《{meta.title or meta.remote_id}》可能已在书架中。")
+
+    def _on_explore_read(self) -> None:
+        meta = self._selected_explore_meta()
+        if meta is None or self._explore_busy or getattr(self, "_opening", False):
+            return
+        self._request_open(meta, source="explore", restore_progress=True)
 
 
 __all__ = ["OnlineBooksDialog"]

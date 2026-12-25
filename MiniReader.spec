@@ -284,6 +284,7 @@ _HIDDENIMPORTS = [
     "PySide6.QtNetwork" if USE_PYSIDE6 else "PyQt5.QtNetwork",
     "minireader.ui.online_books_dialog",
     "minireader.ui.legado_sources_widget",
+    "minireader.ui.legado_login_dialog",
     "minireader.ui.web_reader_dialog",
     # Legado 规则引擎在纯 Python 插件里延迟导入这些解析库；显式声明，确保
     # 打包后的 exe 内动态加载的书源也能解析 HTML/XML。

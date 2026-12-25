@@ -24,7 +24,12 @@ from minireader.ui.legado_sources_widget import (
     _LEGADO_ORPHAN_THREADS,
     LegadoSourcesWidget,
 )
-from tests.test_legado_sources import make_source
+
+
+def _make_source() -> dict:
+    from tests.test_legado_sources import make_source
+
+    return make_source()
 
 
 class _HostContext:
@@ -54,14 +59,14 @@ class _HostContext:
 
 
 def _source(url: str, name: str, group: str = "", **extra) -> dict:
-    source = make_source()
+    source = _make_source()
     source.update(bookSourceUrl=url, bookSourceName=name, bookSourceGroup=group)
     source.update(extra)
     return source
 
 
 def _local_source(base: str, name: str, *, bad: bool = False, enabled: bool = True) -> dict:
-    source = make_source()
+    source = _make_source()
     source["bookSourceUrl"] = base + ("/bad-root" if bad else "")
     source["bookSourceName"] = name
     source["bookSourceGroup"] = "本地"

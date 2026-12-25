@@ -39,6 +39,7 @@ from minireader.qt import (
     Signal,
 )
 from minireader.ui import theme
+from minireader.ui.legado_login_dialog import LegadoLoginDialog
 
 logger = logging.getLogger(__name__)
 
@@ -120,6 +121,7 @@ class LegadoSourcesWidget(QWidget):
         self._batch_running = False
         self._batch_token = ""
         self._batch_cancel_event: threading.Event | None = None
+        self._login_dialogs: dict[str, Any] = {}
 
         self._filter_timer = QTimer(self)
         self._filter_timer.setSingleShot(True)
@@ -323,9 +325,13 @@ class LegadoSourcesWidget(QWidget):
         single_actions.setSpacing(8)
         self.toggle_btn = self._button("启用 / 禁用", name="LegadoToggleButton")
         self.toggle_btn.clicked.connect(self._on_toggle_selected)
+        self.login_btn = self._button("登录 / Cookie", name="LegadoLoginButton")
+        self.login_btn.setToolTip("打开可见的登录窗口，手动登录并同步该书源的 Cookie。")
+        self.login_btn.clicked.connect(self._on_login_clicked)
         self.delete_btn = self._button("删除", name="LegadoDeleteButton")
         self.delete_btn.clicked.connect(self._on_delete_selected)
         single_actions.addWidget(self.toggle_btn)
+        single_actions.addWidget(self.login_btn)
         single_actions.addWidget(self.delete_btn)
         single_actions.addStretch(1)
         detail.addLayout(single_actions)
@@ -869,6 +875,7 @@ class LegadoSourcesWidget(QWidget):
             self.detail_test_label.setText("单源测试：尚未测试")
             self.toggle_btn.setText("启用 / 禁用")
             self.toggle_btn.setEnabled(False)
+            self.login_btn.setEnabled(False)
             self.test_btn.setEnabled(False)
             self.delete_btn.setEnabled(False)
             return
@@ -900,6 +907,7 @@ class LegadoSourcesWidget(QWidget):
         )
         self.toggle_btn.setText("禁用" if enabled else "启用")
         self.toggle_btn.setEnabled(not self._closed)
+        self.login_btn.setEnabled(bool(sid) and not self._closed)
         self.test_btn.setEnabled(not self._closed)
         self.delete_btn.setEnabled(not self._closed)
 
@@ -1048,6 +1056,39 @@ class LegadoSourcesWidget(QWidget):
         record = self._record_by_id(sid)
         self._update_detail(record)
 
+    def _on_login_clicked(self) -> None:
+        """Open a non-modal per-source login/Cookie dialog."""
+        if self._closed:
+            return
+        sid = str(self._selected_source_id or "")
+        if not sid:
+            return
+        dialog = self._login_dialogs.get(sid)
+        if dialog is not None:
+            try:
+                dialog.show()
+                dialog.raise_()
+                dialog.activateWindow()
+                return
+            except RuntimeError:
+                self._login_dialogs.pop(sid, None)
+        dialog = LegadoLoginDialog(self.plugin, sid, parent=self)
+        self._login_dialogs[sid] = dialog
+        dialog.sessionChanged.connect(lambda _sid, widget=self: widget._refresh_after_login())
+        dialog.finished.connect(lambda _result, key=sid, widget=self: widget._forget_login_dialog(key))
+        dialog.show()
+
+    def _forget_login_dialog(self, source_id: str) -> None:
+        self._login_dialogs.pop(str(source_id), None)
+
+    def _refresh_after_login(self) -> None:
+        if self._closed:
+            return
+        try:
+            self.reload_sources()
+        except Exception:  # noqa: BLE001 - refreshing detail must never crash the UI
+            logger.exception("刷新书源登录态后重载列表失败")
+
     # ================================================================ tasks
     def _start_task(
         self,
@@ -1131,6 +1172,13 @@ class LegadoSourcesWidget(QWidget):
         if self._closed:
             return
         self._closed = True
+        dialogs = list(self._login_dialogs.values())
+        self._login_dialogs.clear()
+        for dialog in dialogs:
+            try:
+                dialog.close()
+            except RuntimeError:
+                pass
         if self._batch_cancel_event is not None:
             try:
                 self._batch_cancel_event.set()

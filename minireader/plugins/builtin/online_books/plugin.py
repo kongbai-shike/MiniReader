@@ -375,6 +375,48 @@ class OnlineBooksPlugin(PluginBase):
             raise ChannelError("Legado 渠道当前不可用", "channel_error", "legado")
         return tester(source_id, keyword=keyword)
 
+    def _legado_adapter(self) -> Any:
+        adapter = self._require_channel_manager().get_adapter("legado")
+        if adapter is None:
+            raise ChannelError("Legado 渠道当前不可用", "channel_error", "legado")
+        return adapter
+
+    # -- Legado discovery / login session proxies -----------------------------
+    def list_legado_explore_sources(self) -> list[Any]:
+        return list(self._legado_adapter().list_explore_sources())
+
+    def get_legado_explore_categories(self, source_id: str) -> list[dict[str, Any]]:
+        return self._legado_adapter().list_explore_categories(source_id)
+
+    def explore_legado_source(
+        self, source_id: str, category_url: str, *, page: int = 1
+    ) -> list[Any]:
+        return self._legado_adapter().explore_source(source_id, category_url, page=page)
+
+    def get_legado_source_cookies(self, source_id: str, url: str = "") -> str:
+        return self._legado_adapter().get_source_cookies(source_id, url)
+
+    def set_legado_source_cookies(
+        self, source_id: str, url: str, raw_cookie_header: str
+    ) -> None:
+        self._legado_adapter().set_source_cookies(source_id, url, raw_cookie_header)
+
+    def clear_legado_source_session(self, source_id: str) -> None:
+        self._legado_adapter().clear_source_session(source_id)
+
+    def get_legado_login_ui(self, source_id: str) -> list[dict[str, Any]]:
+        return self._legado_adapter().get_source_login_ui(source_id)
+
+    def run_legado_login_action(
+        self,
+        source_id: str,
+        action: str,
+        form_values: Mapping[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        return self._legado_adapter().run_source_login_action(
+            source_id, action, form_values
+        )
+
     def _saved_progress(self, book_id: str) -> tuple[int, int] | None:
         """Return the persisted (chapter, offset) or None when absent."""
         store = self.shelf_store

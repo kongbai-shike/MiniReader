@@ -2,9 +2,12 @@
 
 from __future__ import annotations
 
+import copy
 import logging
+import re
 import threading
 import time
+import urllib.parse
 from collections.abc import Mapping
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, as_completed, wait
 from dataclasses import replace
@@ -22,10 +25,15 @@ from .http_client import HttpClient
 from ..legado_rules import (
     legado_book_info,
     legado_content,
+    legado_explore,
     legado_search,
     legado_toc,
+    parse_explore_categories,
+    parse_login_ui,
+    _whole_js_directive,
 )
-from ..legado_js import build_js_state
+from ..legado_js import build_js_state, eval_js
+from ..legado_sessions import LegadoSessionStore, normalize_cookie_url, strip_secrets
 from ..legado_store import JS_UNSUPPORTED_REASON, LegadoSourceRecord, LegadoSourceStore
 from ..models import OnlineBookMeta, OnlineChapter
 
@@ -77,12 +85,20 @@ class LegadoChannelAdapter(ChannelAdapter):
         max_workers: int = 4,
         max_sources: int = 15,
         max_pages: int = 20,
+        session_store: LegadoSessionStore | None = None,
     ) -> None:
         super().__init__(build_legado_manifest(), http_client=http_client)
+        base_dir = (
+            Path(data_dir)
+            if data_dir is not None
+            else Path(store.data_dir)
+            if store is not None
+            else Path.cwd() / "legado_data"
+        )
         if store is None:
-            base_dir = Path(data_dir) if data_dir is not None else Path.cwd() / "legado_data"
             store = LegadoSourceStore(base_dir)
         self.store = store
+        self.session_store = session_store if session_store is not None else LegadoSessionStore(base_dir)
         self.http_client = http_client if http_client is not None else HttpClient()
         self.max_workers = max(1, int(max_workers or 1))
         self.max_sources = max(1, int(max_sources or 1))
@@ -97,17 +113,145 @@ class LegadoChannelAdapter(ChannelAdapter):
         self._clients_lock = threading.Lock()
         self._rate_lock = threading.Lock()
         self._rate_next: dict[str, float] = {}
+        self._session_lock = threading.RLock()
+        self._session_clients_synced: set[str] = set()
+        self._session_state_snapshots: dict[str, tuple[str, dict[str, Any]]] = {}
 
     def _source_client(self, record: LegadoSourceRecord) -> Any:
         """Each source gets its own cookie jar and transport settings."""
-        if not isinstance(self.http_client, HttpClient):
-            return self.http_client
-        with self._clients_lock:
-            client = self._clients.get(record.source_id)
-            if client is None:
-                client = self.http_client.fork(record.source_id)
-                self._clients[record.source_id] = client
-            return client
+        if isinstance(self.http_client, HttpClient):
+            with self._clients_lock:
+                client = self._clients.get(record.source_id)
+                if client is None:
+                    client = self.http_client.fork(record.source_id)
+                    self._clients[record.source_id] = client
+        else:
+            client = self.http_client
+        self._restore_session_cookies(record, client)
+        return client
+
+    def _restore_session_cookies(self, record: LegadoSourceRecord, client: Any) -> None:
+        """Restore persisted cookies into a per-source jar exactly once."""
+        sid = record.source_id
+        with self._session_lock:
+            if sid in self._session_clients_synced:
+                return
+            self._session_clients_synced.add(sid)
+            session = self.session_store.get(sid)
+            if session is None:
+                return
+            set_cookie = getattr(client, "set_cookie", None)
+            if not callable(set_cookie):
+                return
+            for url, raw in session.cookies.items():
+                try:
+                    for part in str(raw).split(";"):
+                        pair = part.strip()
+                        if pair:
+                            set_cookie(url, pair)
+                except Exception:  # noqa: BLE001 - stale cookie must not block loading
+                    logger.warning("无法恢复 Legado 书源的 Cookie 条目")
+
+    def _cookie_entries_from_client(self, client: Any, record: LegadoSourceRecord) -> dict[str, str] | None:
+        """Return canonical URL -> Cookie header entries from a jar, if enumerable."""
+        jar = getattr(client, "cookie_jar", None)
+        if jar is None:
+            return None
+        raw = record.raw if isinstance(record.raw, Mapping) else {}
+        base = str(raw.get("bookSourceUrl") or "").strip()
+        try:
+            parsed_base = urllib.parse.urlsplit(base)
+            base_scheme = parsed_base.scheme if parsed_base.scheme in ("http", "https") else "https"
+        except ValueError:
+            base_scheme = "https"
+        grouped: dict[str, list[str]] = {}
+        try:
+            cookies = list(jar)
+        except Exception:  # noqa: BLE001
+            return None
+        for cookie in cookies:
+            try:
+                name = str(cookie.name or "").strip()
+                value = str(cookie.value or "")
+                if not name:
+                    continue
+                domain = str(cookie.domain or "").lstrip(".").strip()
+                if not domain:
+                    continue
+                scheme = "https" if bool(cookie.secure) or base_scheme == "https" else "http"
+                path = str(cookie.path or "/")
+                if not path.startswith("/"):
+                    path = "/" + path
+                key = f"{scheme}://{domain}{path}"
+                grouped.setdefault(key, []).append(f"{name}={value}")
+            except Exception:  # noqa: BLE001
+                continue
+        return {url: "; ".join(parts) for url, parts in grouped.items() if parts}
+
+    def _sync_session_after_call(
+        self, record: LegadoSourceRecord, state: Any = None
+    ) -> None:
+        """Persist cookie jar and loginHeader/loginInfo changes, never form data."""
+        sid = record.source_id
+        updates: dict[str, Any] = {}
+        client = self._source_client(record)
+        cookie_entries = self._cookie_entries_from_client(client, record)
+        if cookie_entries is None:
+            # A custom/mock client may only expose URL-scoped accessors.
+            getter = getattr(client, "get_cookies_for_url", None)
+            if callable(getter):
+                existing = self.session_store.get(sid)
+                base = str((record.raw if isinstance(record.raw, Mapping) else {}).get("bookSourceUrl") or "")
+                urls = set(existing.cookies.keys()) if existing else set()
+                if base:
+                    urls.add(base)
+                entries: dict[str, str] = {}
+                for url in urls:
+                    try:
+                        header = str(getter(url) or "").strip()
+                    except Exception:  # noqa: BLE001
+                        continue
+                    if header:
+                        entries[url] = header
+                if entries:
+                    cookie_entries = entries
+        if cookie_entries is not None:
+            session = self.session_store.get(sid)
+            previous = dict(session.cookies) if session is not None else {}
+            # The live jar is authoritative for this source; canonical keys may
+            # differ from pasted URL scopes after the first sync.
+            if cookie_entries != previous:
+                updates["cookies"] = cookie_entries
+                updates["replace_cookies"] = True
+        if state is not None:
+            source_info = getattr(state, "source_info", {})
+            if isinstance(source_info, Mapping):
+                header = str(source_info.get("loginHeader") or "")
+                info = source_info.get("loginInfo")
+                info_map = dict(info) if isinstance(info, Mapping) else {}
+                with self._session_lock:
+                    snapshot = self._session_state_snapshots.get(sid)
+                if snapshot is not None:
+                    old_header, old_info = snapshot
+                    if header != old_header:
+                        updates["login_header"] = header
+                    if info_map != old_info:
+                        updates["login_info"] = info_map
+                else:
+                    with self._session_lock:
+                        self._session_state_snapshots[sid] = (header, copy.deepcopy(info_map))
+        if updates:
+            try:
+                self.session_store.update(sid, **updates)
+            except Exception:  # noqa: BLE001 - persistence failure must not crash rules
+                logger.warning("无法保存 Legado 会话状态")
+            if state is not None and isinstance(getattr(state, "source_info", None), Mapping):
+                info = state.source_info.get("loginInfo")
+                with self._session_lock:
+                    self._session_state_snapshots[sid] = (
+                        str(state.source_info.get("loginHeader") or ""),
+                        copy.deepcopy(dict(info)) if isinstance(info, Mapping) else {},
+                    )
 
     def _rate_for_record(self, record: LegadoSourceRecord) -> float:
         raw = record.raw if isinstance(record.raw, Mapping) else {}
@@ -169,6 +313,25 @@ class LegadoChannelAdapter(ChannelAdapter):
             state = self._js_states.get(record.source_id)
             if state is None:
                 state = build_js_state(record.raw)
+                session = self.session_store.get(record.source_id)
+                if session is not None:
+                    if session.login_header:
+                        state.source_info["loginHeader"] = session.login_header
+                    if session.login_info:
+                        state.source_info["loginInfo"] = copy.deepcopy(session.login_info)
+                    state.source_info.setdefault("loginHeader", "")
+                    state.source_info.setdefault("loginInfo", {})
+                state.source_info.setdefault("loginHeader", "")
+                state.source_info.setdefault("loginInfo", {})
+                with self._session_lock:
+                    self._session_state_snapshots[record.source_id] = (
+                        str(state.source_info.get("loginHeader") or ""),
+                        copy.deepcopy(
+                            state.source_info.get("loginInfo")
+                            if isinstance(state.source_info.get("loginInfo"), Mapping)
+                            else {}
+                        ),
+                    )
                 self._js_states[record.source_id] = state
             client = self._source_client(record)
             raw = record.raw if isinstance(record.raw, Mapping) else {}
@@ -214,13 +377,15 @@ class LegadoChannelAdapter(ChannelAdapter):
         by: str = "title",
     ) -> list[OnlineBookMeta]:
         self._acquire_rate(record)
+        state = self._runtime_js_state(record)
         results = legado_search(
             record.raw,
             query,
             self._source_client(record),
             page=page,
-            js_state=self._runtime_js_state(record),
+            js_state=state,
         )
+        self._sync_session_after_call(record, state)
         metas: list[OnlineBookMeta] = []
         for meta, book_url in results:
             remote_id = f"{record.source_id}|{book_url}"
@@ -297,6 +462,7 @@ class LegadoChannelAdapter(ChannelAdapter):
             meta, _toc_url = legado_book_info(
                 record.raw, book_url, self._source_client(record), js_state=state
             )
+            self._sync_session_after_call(record, state)
             meta = replace(meta, channel_id=LEGADO_CHANNEL_ID, remote_id=str(remote_id))
             self.store.mark_checked(record.source_id, error="")
             return meta
@@ -319,6 +485,7 @@ class LegadoChannelAdapter(ChannelAdapter):
                 max_pages=self.max_pages,
                 js_state=state,
             )
+            self._sync_session_after_call(record, state)
             self.store.mark_checked(record.source_id, error="")
             return chapters
         except Exception as exc:  # noqa: BLE001
@@ -342,6 +509,7 @@ class LegadoChannelAdapter(ChannelAdapter):
                 max_pages=self.max_pages,
                 js_state=state,
             )
+            self._sync_session_after_call(record, state)
             self.store.mark_checked(record.source_id, error="")
             return content
         except Exception as exc:  # noqa: BLE001
@@ -427,6 +595,7 @@ class LegadoChannelAdapter(ChannelAdapter):
                 max_pages=self.max_pages,
                 js_state=state,
             )
+            self._sync_session_after_call(record, state)
             if not chapters:
                 raise ChannelError("目录为空", "empty_toc", LEGADO_CHANNEL_ID)
             content = legado_content(
@@ -653,6 +822,323 @@ class LegadoChannelAdapter(ChannelAdapter):
         if not sep or not book_url:
             raise ChannelError("搜索未返回有效书籍地址", "invalid_source")
         return record, book_url
+
+    # ------------------------------------------------ discovery & sessions
+    def _record_or_raise(self, source_id: str) -> LegadoSourceRecord:
+        record = self.store.get_source(str(source_id or ""))
+        if record is None:
+            raise ChannelError(
+                f"Legado 书源不存在：{source_id}", "source_not_found", LEGADO_CHANNEL_ID
+            )
+        return record
+
+    def list_explore_sources(self) -> list[LegadoSourceRecord]:
+        """Enabled runnable sources that declare a non-empty exploreUrl."""
+        records = self.store.query_sources(
+            enabled_only=True, runnable_only=True, offset=0, limit=None
+        )
+        result: list[LegadoSourceRecord] = []
+        for record in records:
+            raw = record.raw if isinstance(record.raw, Mapping) else {}
+            explore = raw.get("exploreUrl")
+            if isinstance(explore, str) and explore.strip():
+                result.append(record)
+        return result
+
+    def list_explore_categories(self, source_id: str) -> list[dict[str, Any]]:
+        record = self._record_or_raise(source_id)
+        state = self._runtime_js_state(record)
+        categories = parse_explore_categories(
+            record.raw,
+            base_url=str((record.raw if isinstance(record.raw, Mapping) else {}).get("bookSourceUrl") or ""),
+            http_client=self._source_client(record),
+            js_state=state,
+        )
+        self._sync_session_after_call(record, state)
+        return categories
+
+    def explore_source(
+        self, source_id: str, category_url: str, *, page: int = 1
+    ) -> list[OnlineBookMeta]:
+        record = self._resolve_remote_parts_for_explore(source_id)
+        try:
+            self._acquire_rate(record)
+            state = self._runtime_js_state(record)
+            results = legado_explore(
+                record.raw,
+                category_url,
+                self._source_client(record),
+                page=page,
+                js_state=state,
+            )
+            self._sync_session_after_call(record, state)
+            metas: list[OnlineBookMeta] = []
+            for meta, book_url in results:
+                metas.append(
+                    replace(
+                        meta,
+                        channel_id=LEGADO_CHANNEL_ID,
+                        remote_id=f"{record.source_id}|{book_url}",
+                    )
+                )
+            self.store.mark_checked(record.source_id, error="")
+            return metas
+        except Exception as exc:  # noqa: BLE001
+            self.store.mark_checked(record.source_id, error=_error_text(exc))
+            raise
+
+    def _resolve_remote_parts_for_explore(self, source_id: str) -> LegadoSourceRecord:
+        record = self._record_or_raise(source_id)
+        if not record.supports_js:
+            raise ChannelError(JS_UNSUPPORTED_REASON, "unsupported_js", LEGADO_CHANNEL_ID)
+        if not record.enabled:
+            raise ChannelError(
+                f"Legado 书源未启用：{record.name}", "source_disabled", LEGADO_CHANNEL_ID
+            )
+        return record
+
+    def get_source_cookies(self, source_id: str, url: str = "") -> str:
+        sid = str(source_id or "").strip()
+        record = self.store.get_source(sid)
+        if record is None:
+            return ""
+        raw = record.raw if isinstance(record.raw, Mapping) else {}
+        base = str(raw.get("bookSourceUrl") or "").strip()
+        target_raw = str(url or "").strip() or base
+        if not target_raw:
+            return ""
+        try:
+            target = normalize_cookie_url(target_raw)
+        except ValueError as exc:
+            raise ChannelError(str(exc), "invalid_argument", LEGADO_CHANNEL_ID) from exc
+        client = self._source_client(record)
+        getter = getattr(client, "get_cookies_for_url", None)
+        if callable(getter):
+            try:
+                header = str(getter(target) or "").strip()
+            except Exception:  # noqa: BLE001
+                header = ""
+            if header:
+                return header
+        session = self.session_store.get(sid)
+        if session is None:
+            return ""
+        target_parts = urllib.parse.urlsplit(target)
+        target_host = (target_parts.hostname or "").lower()
+        matches: list[str] = []
+        for raw_url, raw_header in session.cookies.items():
+            try:
+                parts = urllib.parse.urlsplit(normalize_cookie_url(raw_url))
+            except ValueError:
+                continue
+            host = (parts.hostname or "").lower()
+            if host != target_host:
+                continue
+            base_path = parts.path or "/"
+            wanted_path = target_parts.path or "/"
+            if wanted_path.startswith(base_path):
+                matches.append(str(raw_header))
+        return "; ".join(matches)
+
+    @staticmethod
+    def _validated_cookie_header(raw_cookie_header: Any) -> str:
+        text = str(raw_cookie_header or "").strip()
+        if not text or any(ch in text for ch in "\r\n\x00"):
+            raise ValueError("Cookie 头不能为空且不能包含控制字符")
+        for part in text.split(";"):
+            name, sep, _value = part.partition("=")
+            if not sep or not name.strip():
+                raise ValueError("Cookie 头格式无效")
+        return text
+
+    def set_source_cookies(
+        self, source_id: str, url: str, raw_cookie_header: str
+    ) -> None:
+        record = self._record_or_raise(source_id)
+        try:
+            target = normalize_cookie_url(url)
+            raw = self._validated_cookie_header(raw_cookie_header)
+        except ValueError as exc:
+            raise ChannelError(str(exc), "invalid_argument", LEGADO_CHANNEL_ID) from exc
+        if not target:
+            raise ChannelError("缺少 Cookie 地址", "invalid_argument", LEGADO_CHANNEL_ID)
+        client = self._source_client(record)
+        setter = getattr(client, "set_cookie", None)
+        if callable(setter):
+            try:
+                # ``raw_cookie_header`` is a browser-style Cookie header and may
+                # contain several ``name=value`` pairs.  Calling ``set_cookie``
+                # once with the whole header lets SimpleCookie fold later pairs
+                # into the first cookie's attributes, so store each pair.
+                for part in raw.split(";"):
+                    pair = part.strip()
+                    if pair:
+                        setter(target, pair)
+            except Exception as exc:
+                if isinstance(exc, ChannelError):
+                    raise
+                raise ChannelError(
+                    "Cookie 格式无效", "invalid_argument", LEGADO_CHANNEL_ID
+                ) from exc
+        state = self._runtime_js_state(record)
+        state.cookies[target] = raw
+        # Persist even when a non-jar client cannot enumerate its cookies.
+        session = self.session_store.get(record.source_id)
+        existing = dict(session.cookies) if session is not None else {}
+        existing[target] = raw
+        self.session_store.update(
+            record.source_id, cookies=existing, replace_cookies=True
+        )
+        if getattr(client, "cookie_jar", None) is not None:
+            self._sync_session_after_call(record, state)
+        else:
+            self._sync_session_after_call(record, state)
+
+    def clear_source_session(self, source_id: str) -> None:
+        sid = str(source_id or "").strip()
+        if not sid:
+            return
+        self.session_store.clear(sid)
+        with self._session_lock:
+            self._session_clients_synced.discard(sid)
+            self._session_state_snapshots.pop(sid, None)
+        with self._js_states_lock:
+            self._js_states.pop(sid, None)
+        record = self.store.get_source(sid)
+        if record is not None:
+            client = self._source_client(record)
+            remover = getattr(client, "remove_cookies", None)
+            if callable(remover):
+                try:
+                    remover(None)
+                except TypeError:
+                    try:
+                        remover()
+                    except Exception:  # noqa: BLE001
+                        logger.warning("无法清理 Legado 书源的 Cookie JAR")
+                except Exception:  # noqa: BLE001
+                    logger.warning("无法清理 Legado 书源的 Cookie JAR")
+        # Recreate the cookie restore marker for the next operation.
+        with self._session_lock:
+            self._session_clients_synced.discard(sid)
+
+    def get_source_login_ui(self, source_id: str) -> list[dict[str, Any]]:
+        record = self._record_or_raise(source_id)
+        state = self._runtime_js_state(record)
+        ui = parse_login_ui(
+            record.raw,
+            http_client=self._source_client(record),
+            js_state=state,
+        )
+        self._sync_session_after_call(record, state)
+        return ui
+
+    @staticmethod
+    def _redact_login_values(text: str, form_values: Mapping[str, Any] | None) -> str:
+        output = str(text or "")
+        if not isinstance(form_values, Mapping):
+            return output
+        for key, value in form_values.items():
+            normalized = str(key).lower().replace("-", "").replace("_", "")
+            if not (
+                "password" in normalized
+                or normalized in ("passwd", "pwd", "pass", "passcode")
+            ):
+                continue
+            secret = str(value or "")
+            if len(secret) >= 2:
+                output = output.replace(secret, "***")
+        return output
+
+    def run_source_login_action(
+        self, source_id: str, action: str, form_values: Mapping[str, Any] | None = None
+    ) -> dict[str, Any]:
+        """Run a user-initiated loginUi action; never logs form secrets."""
+        sid = str(source_id or "").strip()
+        record = self.store.get_source(sid)
+        if record is None:
+            return {"ok": False, "message": f"Legado 书源不存在：{source_id}", "logs": []}
+        state = self._runtime_js_state(record)
+        raw = record.raw if isinstance(record.raw, Mapping) else {}
+        login_url = str(raw.get("loginUrl") or "").strip()
+        action_text = str(action or "").strip()
+        init_code = ""
+        if login_url and not re.match(r"^https?://", login_url, re.I):
+            is_js, script = _whole_js_directive(login_url)
+            if is_js:
+                init_code = script
+            elif any(marker in login_url for marker in ("function ", "=>", "java.", "var ", "let ", "const ")):
+                init_code = login_url
+        if action_text and re.fullmatch(r"[A-Za-z_$][\w$]*", action_text):
+            action_text += "()"
+        if not init_code and not action_text:
+            message = (
+                "请在「网页登录」页手动完成登录，再同步当前站点 Cookie"
+                if login_url
+                else "该书源没有可执行的登录动作"
+            )
+            return {"ok": False, "message": message, "logs": []}
+        safe_form: dict[str, Any] = {}
+        if isinstance(form_values, Mapping):
+            safe_form = {
+                str(k): v
+                for k, v in form_values.items()
+                if isinstance(v, (str, int, float, bool)) or v is None
+            }
+        variables: dict[str, Any] = {
+            "form": safe_form,
+            "formValues": safe_form,
+            "loginForm": safe_form,
+        }
+        for key, value in safe_form.items():
+            if re.fullmatch(r"[A-Za-z_$][A-Za-z0-9_$]*", key):
+                variables[key] = value
+        parts: list[str] = []
+        if init_code:
+            parts.append(init_code.rstrip().rstrip(";") + ";")
+        if action_text:
+            parts.append(action_text.rstrip().rstrip(";") + ";")
+        script = "\n".join(parts)
+        start_logs = len(state.logs)
+        ok = False
+        error_message = ""
+        existing_info = state.source_info.get("loginInfo")
+        merged_info: dict[str, Any] = (
+            dict(existing_info) if isinstance(existing_info, Mapping) else {}
+        )
+        merged_info.update(safe_form)
+        state.source_info["loginInfo"] = merged_info
+        try:
+            eval_js(
+                script,
+                result="",
+                base_url=str(raw.get("bookSourceUrl") or ""),
+                source=raw,
+                state=state,
+                http_client=self._source_client(record),
+                variables=variables,
+            )
+            ok = True
+        except Exception as exc:  # noqa: BLE001 - report action failures to the caller
+            error_message = self._redact_login_values(_error_text(exc), form_values)
+        finally:
+            cleaned = strip_secrets(state.source_info.get("loginInfo"))
+            state.source_info["loginInfo"] = cleaned if isinstance(cleaned, dict) else {}
+        try:
+            self._sync_session_after_call(record, state)
+        except Exception:  # noqa: BLE001
+            logger.warning("无法保存 Legado 登录会话状态")
+        logs = [
+            self._redact_login_values(str(line), form_values)
+            for line in state.logs[start_logs:]
+        ]
+        if ok:
+            message = logs[-1] if logs else "登录操作已完成，请刷新书源或重试访问"
+        else:
+            message = error_message or (logs[-1] if logs else "登录操作失败")
+            if not logs and message:
+                logs = [message]
+        return {"ok": ok, "message": message, "logs": logs}
 
     def close(self) -> None:
         self.store.close()

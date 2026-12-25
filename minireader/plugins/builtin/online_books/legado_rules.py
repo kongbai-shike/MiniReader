@@ -3911,6 +3911,465 @@ def legado_content(
     return result.strip()
 
 
+def _whole_js_directive(text: str) -> tuple[bool, str]:
+    """Return ``(is_js, script)`` when the whole rule is an @js/<js> block."""
+    stripped = str(text or "").lstrip("\ufeff").strip()
+    match = re.match(r"(?is)^@js\s*:\s*(.*)$", stripped)
+    if match:
+        return True, match.group(1)
+    match = re.match(r"(?is)^<js\b[^>]*>(.*)</js>\s*$", stripped)
+    if match:
+        return True, match.group(1)
+    return False, ""
+
+
+def _explore_style(value: Any) -> dict[str, Any]:
+    if isinstance(value, Mapping):
+        return dict(value)
+    if isinstance(value, str) and value.strip():
+        try:
+            parsed = json.loads(value)
+        except (TypeError, ValueError):
+            return {}
+        return dict(parsed) if isinstance(parsed, Mapping) else {}
+    return {}
+
+
+def _normalize_explore_entry(entry: Any, base_url: str) -> dict[str, Any] | None:
+    if isinstance(entry, Mapping):
+        title = str(
+            entry.get("title")
+            or entry.get("name")
+            or entry.get("label")
+            or ""
+        ).strip()
+        raw_url = str(
+            entry.get("url")
+            or entry.get("href")
+            or entry.get("link")
+            or ""
+        ).strip()
+        explicit_header = bool(
+            entry.get("is_header")
+            or entry.get("isHeader")
+            or entry.get("header")
+            or entry.get("isGroup")
+        )
+        style = _explore_style(entry.get("style"))
+    elif isinstance(entry, str):
+        text = entry.strip()
+        if not text:
+            return None
+        explicit_header = False
+        if "::" in text:
+            title, raw_url = text.split("::", 1)
+            title, raw_url = title.strip(), raw_url.strip()
+        else:
+            title, raw_url = text, ""
+            if title.startswith("##"):
+                title = title[2:].strip()
+                explicit_header = True
+        style = {}
+    else:
+        return None
+    if not title and not raw_url:
+        return None
+    is_header = explicit_header or not raw_url or raw_url == "#"
+    url = ""
+    if not is_header:
+        url = _abs_url(raw_url, base_url) if base_url else raw_url
+        if not url:
+            # Keep the template when the caller supplied relative categories
+            # without a base URL; discovery must not silently discard them.
+            url = raw_url
+    return {
+        "title": title or raw_url,
+        "url": url,
+        "is_header": bool(is_header),
+        "style": style,
+    }
+
+
+def _normalize_explore_entry_list(value: Any, base_url: str) -> list[dict[str, Any]]:
+    result: list[dict[str, Any]] = []
+    for entry in value:
+        normalized = _normalize_explore_entry(entry, base_url)
+        if normalized is not None:
+            result.append(normalized)
+    return result
+
+
+def parse_explore_categories(
+    source: Mapping[str, Any],
+    *,
+    base_url: str = "",
+    http_client: Any = None,
+    js_state: Any = None,
+) -> list[dict[str, Any]]:
+    """Parse Legado ``exploreUrl`` line, JSON, or script forms.
+
+    Every result has exactly ``title``, ``url``, ``is_header`` and ``style``.
+    Header entries carry an empty URL and are never fetched.
+    """
+    if not isinstance(source, Mapping):
+        raise ChannelError("Legado 书源格式无效", "invalid_source")
+    raw = source.get("exploreUrl")
+    if raw is None or raw == "":
+        return []
+    base = str(base_url or "").strip() or _source_base(source)
+    state = _js_state_for(source, js_state)
+    value: Any = raw
+    if isinstance(raw, str):
+        is_js, script = _whole_js_directive(raw)
+        if is_js:
+            value = _js_call(
+                script,
+                result="",
+                base_url=base,
+                source=source,
+                js_state=state,
+                http_client=http_client,
+                key="",
+                page=1,
+            )
+        elif _JS_RE.search(raw) or _inline_template_has_js(raw):
+            value = _evaluate_js_template(
+                raw,
+                key="",
+                page=1,
+                base_url=base,
+                source=source,
+                js_state=state,
+                http_client=http_client,
+            )
+    if isinstance(value, Mapping):
+        for key in ("list", "data", "categories", "items"):
+            nested = value.get(key)
+            if isinstance(nested, (list, tuple, Mapping)):
+                value = nested
+                break
+        else:
+            value = [value]
+    if isinstance(value, (list, tuple)):
+        entries: list[Any] = []
+        for item in value:
+            if isinstance(item, str) and not str(item).strip().startswith(("{", "[")):
+                entries.extend(
+                    part.strip()
+                    for part in re.split(r"&&|\r?\n", item)
+                    if part.strip()
+                )
+            else:
+                entries.append(item)
+        return _normalize_explore_entry_list(entries, base)
+    text = str(value or "").lstrip("\ufeff").strip()
+    if not text:
+        return []
+    if text.startswith(("[", "{")):
+        try:
+            parsed = json.loads(text)
+        except (TypeError, ValueError) as exc:
+            raise ChannelError(
+                f"exploreUrl 返回的 JSON 无效：{exc}", "invalid_json", "legado"
+            ) from exc
+        if isinstance(parsed, Mapping):
+            for key in ("list", "data", "categories", "items"):
+                if key in parsed:
+                    parsed = parsed[key]
+                    break
+            else:
+                parsed = [parsed]
+        if isinstance(parsed, (list, tuple)):
+            return _normalize_explore_entry_list(parsed, base)
+    parts = [
+        part.strip() for part in re.split(r"&&|\r?\n", text) if part.strip()
+    ]
+    return _normalize_explore_entry_list(parts, base)
+
+
+def _extract_explore_results(
+    rule: Mapping[str, Any],
+    root: Any,
+    final_url: str,
+    *,
+    source: Mapping[str, Any],
+    js_state: Any,
+    http_client: Any,
+    page: int,
+) -> list[tuple[OnlineBookMeta, str]]:
+    list_rule = _field_rule(rule, "bookList", "list")
+    if not list_rule:
+        return []
+    items = extract_list(
+        root,
+        list_rule,
+        base_url=final_url,
+        source=source,
+        js_state=js_state,
+        http_client=http_client,
+        key="",
+        page=int(page),
+    )
+    name_rule = _field_rule(rule, "name", "title")
+    author_rule = _field_rule(rule, "author")
+    kind_rule = _field_rule(rule, "kind", "category")
+    last_rule = _field_rule(rule, "lastChapter", "latestChapter")
+    intro_rule = _field_rule(rule, "intro")
+    cover_rule = _field_rule(rule, "coverUrl", "cover")
+    book_url_rule = _field_rule(rule, "bookUrl")
+    context = dict(
+        source=source,
+        js_state=js_state,
+        http_client=http_client,
+        key="",
+        page=int(page),
+    )
+    results: list[tuple[OnlineBookMeta, str]] = []
+    for item in items:
+        if not isinstance(item, (Mapping, Tag)) and BeautifulSoup is None:
+            continue
+        title = (
+            _resolve_field(item, name_rule, final_url, **context)
+            if name_rule
+            else (_tag_text(item).strip() if isinstance(item, Tag) else "")
+        )
+        raw_book_url = (
+            _resolve_field(item, book_url_rule, final_url, **context)
+            if book_url_rule
+            else ""
+        )
+        if not raw_book_url and isinstance(item, Tag):
+            link = item if getattr(item, "name", "") == "a" else item.find("a", href=True)
+            if link is not None:
+                raw_book_url = _abs_url(link.get("href"), final_url)
+        book_url = _abs_url(raw_book_url, final_url)
+        if not title or not book_url:
+            continue
+        meta = OnlineBookMeta(
+            channel_id="legado",
+            remote_id=legado_source_id_for_flow(_source_base(source)),
+            title=title,
+            author=_resolve_field(item, author_rule, final_url, **context),
+            cover_url=_resolve_field(
+                item, cover_rule, final_url, for_url=True, **context
+            ),
+            category=_resolve_field(item, kind_rule, final_url, **context),
+            intro=_resolve_field(item, intro_rule, final_url, **context),
+            latest_chapter=_resolve_field(item, last_rule, final_url, **context),
+        )
+        consumed = {
+            "name", "title", "author", "kind", "category", "lastchapter",
+            "latestchapter", "intro", "coverurl", "cover", "bookurl",
+            "booklist", "list",
+        }
+        for extra_key, extra_rule in rule.items():
+            if (
+                str(extra_key).lower() in consumed
+                or not isinstance(extra_rule, str)
+            ):
+                continue
+            lower_extra = extra_rule.lower()
+            if any(
+                marker in lower_extra
+                for marker in (
+                    "@put", "java.put", "source.put", "putvariable",
+                    "setvariable",
+                )
+            ):
+                try:
+                    _resolve_field(item, extra_rule, final_url, **context)
+                except Exception:
+                    pass
+        results.append((meta, book_url))
+    return results
+
+
+def legado_explore(
+    source: Mapping[str, Any],
+    category_url: str,
+    http_client: Any,
+    *,
+    page: int = 1,
+    js_state: Any = None,
+) -> list[tuple[OnlineBookMeta, str]]:
+    """Run a Legado discovery category, preferring ruleExplore over ruleSearch."""
+    if not isinstance(source, Mapping):
+        raise ChannelError("Legado 书源格式无效", "invalid_source")
+    state = _js_state_for(source, js_state)
+    base = _source_base(source)
+    page = int(page)
+    candidates: list[Mapping[str, Any]] = []
+    rule_explore = source.get("ruleExplore")
+    if isinstance(rule_explore, Mapping) and any(
+        isinstance(value, str) and value.strip()
+        for value in rule_explore.values()
+    ):
+        candidates.append(rule_explore)
+    rule_search = source.get("ruleSearch")
+    if isinstance(rule_search, Mapping) and any(
+        isinstance(value, str) and value.strip()
+        for value in rule_search.values()
+    ):
+        candidates.append(rule_search)
+    if not candidates:
+        raise ChannelError("书源缺少发现规则和搜索规则", "invalid_source")
+    url = str(category_url or "").strip()
+    if not url:
+        url = str(source.get("searchUrl") or "").strip()
+    if not url:
+        raise ChannelError("缺少发现分类地址", "invalid_argument", "legado")
+    # A category generated by parse_explore_categories already carries the
+    # source base; using it as the request base also preserves relative rules.
+    text, final_url = _fetch(
+        http_client,
+        url,
+        base,
+        key="",
+        page=page,
+        source=source,
+        js_state=state,
+    )
+    root = _parse_root(text)
+    for rule in candidates:
+        results = _extract_explore_results(
+            rule,
+            root,
+            final_url,
+            source=source,
+            js_state=state,
+            http_client=http_client,
+            page=page,
+        )
+        if results:
+            return results
+    return []
+
+
+def parse_login_ui(
+    source: Mapping[str, Any],
+    *,
+    http_client: Any = None,
+    js_state: Any = None,
+) -> list[dict[str, Any]]:
+    """Parse a Legado ``loginUi`` JSON array or @js/<js> dynamic form."""
+    if not isinstance(source, Mapping):
+        return []
+    raw = source.get("loginUi")
+    if raw is None or raw == "":
+        return []
+    base = _source_base(source)
+    state = _js_state_for(source, js_state)
+    value: Any = raw
+    if isinstance(raw, str):
+        is_js, script = _whole_js_directive(raw)
+        if is_js:
+            value = _js_call(
+                script,
+                result="",
+                base_url=base,
+                source=source,
+                js_state=state,
+                http_client=http_client,
+                key="",
+                page=1,
+            )
+        elif _JS_RE.search(raw) or _inline_template_has_js(raw):
+            value = _evaluate_js_template(
+                raw,
+                key="",
+                page=1,
+                base_url=base,
+                source=source,
+                js_state=state,
+                http_client=http_client,
+            )
+    if isinstance(value, str):
+        text = value.lstrip("\ufeff").strip()
+        if not text:
+            return []
+        try:
+            value = json.loads(text)
+        except (TypeError, ValueError):
+            return []
+    if isinstance(value, Mapping):
+        for key in ("fields", "items", "list", "ui"):
+            if isinstance(value.get(key), (list, tuple)):
+                value = value[key]
+                break
+        else:
+            value = [value]
+    if not isinstance(value, (list, tuple)):
+        return []
+    aliases = {
+        "input": "text",
+        "textinput": "text",
+        "edittext": "text",
+        "passwd": "password",
+        "pass": "password",
+        "submit": "button",
+        "btn": "button",
+        "header": "title",
+        "heading": "title",
+        "textview": "title",
+        "label": "title",
+    }
+    fields: list[dict[str, Any]] = []
+    for item in value:
+        if isinstance(item, str):
+            stripped = item.strip()
+            if not stripped:
+                continue
+            # Tolerate a JSON-encoded item inside the array.
+            if stripped.startswith("{"):
+                try:
+                    item = json.loads(stripped)
+                except (TypeError, ValueError):
+                    item = {"type": "title", "name": stripped, "title": stripped}
+            else:
+                item = {"type": "title", "name": stripped, "title": stripped}
+        if not isinstance(item, Mapping):
+            continue
+        kind_raw = str(item.get("type") or item.get("viewType") or "text").strip().lower()
+        kind = aliases.get(kind_raw, kind_raw)
+        if kind not in ("text", "password", "button", "title"):
+            kind = "text"
+        name = str(
+            item.get("name") or item.get("key") or item.get("id") or ""
+        ).strip()
+        label = str(
+            item.get("title")
+            or item.get("label")
+            or item.get("viewName")
+            or item.get("hint")
+            or item.get("name")
+            or ("登录" if kind == "button" else "")
+        ).strip()
+        if not name:
+            name = label
+        action = str(item.get("action") or item.get("onClick") or "").strip()
+        placeholder = str(
+            item.get("placeholder") or item.get("hint") or ""
+        ).strip()
+        default_value = ""
+        if kind != "password":
+            raw_value = item.get("value")
+            if raw_value is not None and not isinstance(raw_value, Mapping):
+                default_value = str(raw_value)
+        fields.append(
+            {
+                "name": name,
+                "type": kind,
+                "label": label or name,
+                "title": label or name,
+                "action": action,
+                "value": default_value,
+                "placeholder": placeholder,
+                "style": _explore_style(item.get("style")),
+            }
+        )
+    return fields
+
+
 __all__ = [
     "RequestSpec",
     "apply_replace_regex",
@@ -3921,7 +4380,10 @@ __all__ = [
     "extract_texts",
     "legado_book_info",
     "legado_content",
+    "legado_explore",
     "legado_search",
     "legado_toc",
+    "parse_explore_categories",
+    "parse_login_ui",
     "source_uses_js",
 ]

@@ -410,7 +410,7 @@ class OnlineBooksDialogTests(unittest.TestCase):
         self.assertTrue(bool(dialog.windowFlags() & Qt.Tool))
         self.assertEqual(
             [dialog.tabs.tabText(i) for i in range(dialog.tabs.count())],
-            ["搜索与发现", "在线书架", "阅读历史", "渠道管理", "Legado 书源"],
+            ["搜索与发现", "在线书架", "阅读历史", "渠道管理", "Legado 书源", "发现"],
         )
         self.assertIs(dialog.legado_page, dialog.tabs.widget(4))
         self.assertEqual(dialog.objectName(), "OnlineBooksDialog")
