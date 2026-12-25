@@ -199,6 +199,8 @@ QStackedWidget = QtWidgets.QStackedWidget
 # 漫画模式 A/B 要驱动自己的滚动条；AutoScroller 只认 value()/maximum()/setValue()，
 # 所以它需要一个真的 QScrollBar（tests/test_autoscroll.py 早就这么做了）。
 QScrollBar = QtWidgets.QScrollBar
+# 可选模块的安装与下载进度；只用于界面反馈，不参与核心逻辑。
+QProgressBar = QtWidgets.QProgressBar
 
 # The 章节目录 list is virtualised: a real book has a few thousand chapters and a
 # pathological one had 165,858, and a QListWidget with that many items takes seconds to

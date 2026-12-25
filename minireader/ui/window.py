@@ -57,7 +57,11 @@ import logging
 import os
 import threading
 
+from .. import __version__
 from .. import snap as snapmod
+from ..app_paths import user_data_dir
+from ..modules.installer import ModuleInstaller
+from ..modules.sidecar import SidecarHost
 from .. import win32
 from ..core.book_base import KIND_COMIC, KIND_TEXT
 from ..core.formats import DUAL_IDENTITY_EXTS, _ext_of, dialog_filters, support_note
@@ -644,6 +648,8 @@ class MiniWindow(QWidget):
 
     # 插件的工作线程不能直接碰 Qt 控件：用队列连接把刷新请求送回 GUI 线程。
     plugin_refresh_requested = Signal(object)
+    # 扩展模块的 JSON-RPC 回调也来自后台线程；统一经队列回到 GUI 线程。
+    module_callback_requested = Signal(object)
 
     def __init__(
         self,
@@ -653,9 +659,14 @@ class MiniWindow(QWidget):
         hotkeys=None,
         store_path: str | os.PathLike[str] | None = None,
         plugin_manager: PluginManager | None = None,
+        module_installer: ModuleInstaller | None = None,
+        sidecar_host: SidecarHost | None = None,
     ) -> None:
         super().__init__()
         self.plugin_refresh_requested.connect(self._on_plugin_refresh_book)
+        self.module_callback_requested.connect(self._on_module_callback_requested)
+        self._module_entries: dict[tuple[str, str], dict] = {}
+        self._last_module_message = ""
         self.settings = settings
         self.progress = progress
         self.library = library
@@ -810,6 +821,7 @@ class MiniWindow(QWidget):
         self.apply_opacity(self.settings.target_opacity(active=True), animate=False)
         # 插件在界面搭好后再启动：on_load / on_enable 可能立刻注册入口或
         # 通过 ctx.show_message 往状态栏写字，那时这些控件必须已经存在。
+        self._init_modules(module_installer, sidecar_host)
         self.plugin_manager = (
             plugin_manager if plugin_manager is not None else self._create_plugin_manager()
         )
@@ -817,6 +829,183 @@ class MiniWindow(QWidget):
         self._start_plugins()
 
     # ---- plugins ---------------------------------------------------------
+
+    # ---- standalone modules ----------------------------------------------
+
+    def _init_modules(self, module_installer=None, sidecar_host=None) -> None:
+        """构造扩展模块宿主并接入窗口回调；测试可注入自己的宿主。"""
+        modules_dir = user_data_dir() / "modules"
+        data_root = user_data_dir() / "plugin_data"
+        self.module_installer = (
+            module_installer
+            if module_installer is not None
+            else ModuleInstaller(
+                modules_dir,
+                app_version=__version__,
+                data_root=data_root,
+            )
+        )
+        if sidecar_host is not None:
+            host = sidecar_host
+            self.sidecar_host = host
+        else:
+            host = SidecarHost(
+                modules_dir,
+                app_version=__version__,
+                register_entry_cb=self._on_module_entry_registered,
+                open_book_cb=self._on_module_open_book,
+                refresh_book_cb=self._on_module_refresh_book,
+                show_message_cb=self._on_module_show_message,
+                theme_provider=lambda: theme.CURRENT,
+            )
+            self.sidecar_host = host
+        bindings = (
+            ("register_entry_cb", self._on_module_entry_registered),
+            ("open_book_cb", self._on_module_open_book),
+            ("refresh_book_cb", self._on_module_refresh_book),
+            ("show_message_cb", self._on_module_show_message),
+        )
+        for attr, callback in bindings:
+            try:
+                if getattr(host, attr, None) is None:
+                    setattr(host, attr, callback)
+            except Exception:
+                logger.exception("cannot bind module host callback %s", attr)
+        try:
+            if getattr(host, "_theme_provider", None) in (None, "light"):
+                host._theme_provider = lambda: theme.CURRENT
+        except Exception:
+            logger.exception("cannot bind module host theme provider")
+
+    def _send_module_callback(self, payload: dict) -> None:
+        """主线程直接处理；模块读线程经队列信号回到 GUI 线程。"""
+        if threading.current_thread() is threading.main_thread():
+            self._handle_module_callback(payload)
+            return
+        try:
+            self.module_callback_requested.emit(payload)
+        except RuntimeError:
+            # 窗口已在销毁途中，迟到的模块请求直接丢弃。
+            pass
+
+    def _on_module_entry_registered(self, module_id: str, entry) -> None:
+        try:
+            record = dict(entry) if isinstance(entry, dict) else {}
+            self._send_module_callback(
+                {
+                    "kind": "entry_registered",
+                    "module_id": str(module_id),
+                    "entry": record,
+                }
+            )
+        except Exception:
+            logger.exception("module entry callback failed")
+
+    def _on_module_show_message(
+        self, module_id: str, title: str, message: str, level: str = "info"
+    ) -> None:
+        try:
+            self._send_module_callback(
+                {
+                    "kind": "show_message",
+                    "module_id": str(module_id),
+                    "title": str(title),
+                    "message": str(message),
+                    "level": str(level or "info"),
+                }
+            )
+        except Exception:
+            logger.exception("module message callback failed")
+
+    def _on_module_callback_requested(self, payload) -> None:
+        if threading.current_thread() is not threading.main_thread():
+            return
+        self._handle_module_callback(payload)
+
+    def _handle_module_callback(self, payload) -> None:
+        if not isinstance(payload, dict):
+            return
+        try:
+            kind = payload.get("kind")
+            if kind == "entry_registered":
+                module_id = str(payload.get("module_id") or "")
+                entry = payload.get("entry")
+                entry_id = (
+                    str(entry.get("entry_id") or entry.get("id") or "")
+                    if isinstance(entry, dict)
+                    else ""
+                )
+                if module_id and entry_id and isinstance(entry, dict):
+                    self._module_entries[(module_id, entry_id)] = dict(entry)
+            elif kind == "show_message":
+                module_id = str(payload.get("module_id") or "")
+                title = str(payload.get("title") or "")
+                message = str(payload.get("message") or "")
+                level = str(payload.get("level") or "info")
+                self._last_module_message = (
+                    f"{title}：{message}" if title and message else (title or message or "")
+                )
+                self._plugin_show_message(title, message, level)
+            elif kind == "open_book":
+                path = str(payload.get("path") or "")
+                if path:
+                    self._open_module_book_path(path)
+            elif kind == "refresh_book":
+                path = str(payload.get("path") or "")
+                self._refresh_module_book(path)
+        except Exception:
+            logger.exception("module host callback failed")
+
+    @staticmethod
+    def _module_book_path(book) -> str:
+        if isinstance(book, dict):
+            for key in ("path", "book_path", "book_url", "bookUrl", "file_path", "file"):
+                value = book.get(key)
+                if isinstance(value, str) and value.strip():
+                    return value
+            return ""
+        value = getattr(book, "path", "")
+        return str(value) if value else ""
+
+    def _open_module_book_path(self, path: str) -> bool:
+        try:
+            loader = getattr(self, "load_path", None)
+            if callable(loader):
+                return bool(loader(path))
+        except Exception:
+            logger.exception("module open_book failed for %s", path)
+        return False
+
+    def _on_module_open_book(self, module_id: str, book) -> bool:
+        """模块通过 RPC 请求打开本地书：后台线程入队，主线程直接加载。"""
+        path = self._module_book_path(book)
+        if not path:
+            return False
+        if threading.current_thread() is threading.main_thread():
+            return self._open_module_book_path(path)
+        try:
+            self.module_callback_requested.emit(
+                {"kind": "open_book", "module_id": str(module_id), "path": path}
+            )
+        except RuntimeError:
+            return False
+        return True
+
+    def _on_module_refresh_book(self, module_id: str, book) -> None:
+        """Ask the GUI to refresh the current reader without touching Qt here."""
+        path = self._module_book_path(book)
+        self._send_module_callback(
+            {"kind": "refresh_book", "module_id": str(module_id), "path": path}
+        )
+
+    def _refresh_module_book(self, path: str = "") -> None:
+        current = getattr(self, "book", None)
+        if current is None:
+            return
+        current_path = str(getattr(current, "path", "") or "")
+        if path and current_path and path != current_path:
+            return
+        self._plugin_refresh_book(current)
 
     def _create_plugin_manager(self) -> PluginManager:
         """构造默认宿主管理器；外部（测试）可直接传 plugin_manager 覆盖。"""
@@ -943,6 +1132,53 @@ class MiniWindow(QWidget):
         except Exception:
             logger.exception("plugin entry callback failed")
 
+    def _module_menu_entries(self) -> list[tuple[str, str, str, str]]:
+        """Snapshot running module entries as (module_id, entry_id, label, tooltip)."""
+        host = getattr(self, "sidecar_host", None)
+        if host is None:
+            return []
+        entries = getattr(host, "entries", None)
+        if not isinstance(entries, dict):
+            return []
+
+        def snapshot() -> list[tuple[str, str, str, str]]:
+            rows: list[tuple[str, str, str, str]] = []
+            for module_id, values in list(entries.items()):
+                if not isinstance(values, (list, tuple)):
+                    continue
+                for item in values:
+                    if not isinstance(item, dict):
+                        continue
+                    entry_id = str(item.get("entry_id") or item.get("id") or "")
+                    if not entry_id:
+                        continue
+                    label = str(item.get("label") or entry_id)
+                    tooltip = str(item.get("tooltip") or "")
+                    rows.append((str(module_id), entry_id, label, tooltip))
+            return rows
+
+        lock = getattr(host, "_lock", None)
+        try:
+            if lock is not None:
+                with lock:
+                    return snapshot()
+            return snapshot()
+        except Exception:
+            logger.exception("cannot snapshot module entries")
+            return []
+
+    def _invoke_module_entry(self, module_id: str, entry_id: str, label: str = ""):
+        """模块菜单元动作：调用 sidecar 的 module.open_ui，异常只影响此次点击。"""
+        host = getattr(self, "sidecar_host", None)
+        if host is None:
+            return None
+        try:
+            return host.open_ui(module_id)
+        except Exception as exc:
+            logger.exception("module UI entry failed: %s/%s", module_id, entry_id)
+            self._plugin_show_message("模块", f"打开「{label or entry_id}」失败：{exc}", "error")
+            return None
+
     def _build_plugins_menu(self) -> QMenu:
         """构造 🧩 下拉菜单：动态插件入口 + 管理入口。每次现建，状态不陈旧。"""
         menu = QMenu(self)
@@ -964,7 +1200,19 @@ class MiniWindow(QWidget):
                 lambda _checked=False, cb=callback: self._invoke_plugin_entry(cb)
             )
             menu.addAction(action)
-        if not specs:
+        module_rows = self._module_menu_entries()
+        for module_id, entry_id, label, tip in module_rows:
+            action = QAction(label, menu)
+            if tip:
+                action.setToolTip(tip)
+                action.setStatusTip(tip)
+            action.triggered.connect(
+                lambda _checked=False, m=module_id, e=entry_id, lab=label: self._invoke_module_entry(
+                    m, e, lab
+                )
+            )
+            menu.addAction(action)
+        if not specs and not module_rows:
             empty = QAction("暂无已启用的插件入口", menu)
             empty.setEnabled(False)
             menu.addAction(empty)
@@ -996,7 +1244,12 @@ class MiniWindow(QWidget):
                 return dialog
             except RuntimeError:
                 self._plugin_dialog = None
-        dialog = PluginManagerDialog(self.plugin_manager, self)
+        dialog = PluginManagerDialog(
+            self.plugin_manager,
+            self,
+            module_installer=self.module_installer,
+            sidecar_host=self.sidecar_host,
+        )
         if getattr(self.settings, "hide_from_taskbar", False):
             dialog.setWindowFlag(Qt.Tool, True)
         dialog.setAttribute(Qt.WA_DeleteOnClose, True)
@@ -1063,6 +1316,12 @@ class MiniWindow(QWidget):
                 manager.notify_theme_changed(name)
             except Exception:
                 logger.exception("plugin theme notification failed")
+        modules = getattr(self, "sidecar_host", None)
+        if modules is not None:
+            try:
+                modules.broadcast_theme(str(name))
+            except Exception:
+                logger.exception("module theme notification failed")
         dialog = getattr(self, "_plugin_dialog", None)
         if dialog is not None:
             try:
@@ -1075,6 +1334,16 @@ class MiniWindow(QWidget):
                 dialog.apply_theme()
             except RuntimeError:
                 self._local_bookshelf_dialog = None
+
+    def _notify_modules_stealth(self, hidden: bool) -> None:
+        """隐私模式切换后广播 host.set_stealth；模块故障不影响窗口显示状态。"""
+        modules = getattr(self, "sidecar_host", None)
+        if modules is None:
+            return
+        try:
+            modules.broadcast_stealth(bool(hidden))
+        except Exception:
+            logger.exception("module stealth notification failed")
 
     # ---- construction ----------------------------------------------------
 
@@ -3518,6 +3787,7 @@ class MiniWindow(QWidget):
         self.activateWindow()
         if self.tray is not None:
             self.tray.set_hidden_state(False)
+        self._notify_modules_stealth(False)
         self.refresh_opacity()
 
     # ---- boss key --------------------------------------------------------
@@ -3567,6 +3837,7 @@ class MiniWindow(QWidget):
         self.hide()
         if self.tray is not None:
             self.tray.set_hidden_state(True)
+        self._notify_modules_stealth(True)
 
     def show_from_boss(self) -> None:
         self.boss_hidden = False
@@ -3579,6 +3850,7 @@ class MiniWindow(QWidget):
         self.activateWindow()
         if self.tray is not None:
             self.tray.set_hidden_state(False)
+        self._notify_modules_stealth(False)
         # 老板键是真隐藏，不是移出隐身：清掉移出隐身的临时值，免得把
         # LEAVE_HIDE_OPACITY 当成"用户设置的值"恢复回来。
         self._opacity_before_hide = None
@@ -3642,6 +3914,7 @@ class MiniWindow(QWidget):
         if self.tray is not None:
             self.tray.set_hidden_state(True)
         self._update_tray_stealth_indicator(True)
+        self._notify_modules_stealth(True)
 
     def _leave_stealth_mode(self) -> None:
         """退出隐私模式：停轮询、清状态、把窗口显示回来（并抢回焦点）。
@@ -3669,6 +3942,7 @@ class MiniWindow(QWidget):
         if self.tray is not None:
             self.tray.set_hidden_state(False)
         self._update_tray_stealth_indicator(False)
+        self._notify_modules_stealth(False)
 
     def _stop_stealth_polling(self) -> None:
         """停掉 50ms 轮询并清掉三个会话状态。**不动窗口的可见性**。
@@ -3935,6 +4209,12 @@ class MiniWindow(QWidget):
                 manager.unload_all()
             except Exception:
                 logger.exception("plugin shutdown failed")
+        modules = getattr(self, "sidecar_host", None)
+        if modules is not None:
+            try:
+                modules.shutdown_all()
+            except Exception:
+                logger.exception("module shutdown failed")
         self.persist_progress()
         self.save_geometry()
         # 关窗口必须停掉自动滚动定时器：它每 40ms 动一次滚动条，留着就是个关了窗还在跑的

@@ -187,10 +187,14 @@ class ModuleInstaller:
         *,
         app_version: str | None = None,
         open_timeout: float = 15.0,
+        data_root: Path | str | None = None,
     ) -> None:
         self.modules_dir = Path(modules_dir) if modules_dir is not None else _modules_root()
         self.app_version = app_version or _APP_VERSION
         self.open_timeout = float(open_timeout)
+        # Optional override used by an injected/isolated host. Keeping the
+        # fallback lazy in uninstall preserves the original public behaviour.
+        self.data_root = Path(data_root) if data_root is not None else None
 
     # -- release index -----------------------------------------------------
     def fetch_index(
@@ -419,7 +423,11 @@ class ModuleInstaller:
                 raise ModuleInstallError(f"模块 {module_id} 未安装")
             shutil.rmtree(target)
             if remove_data:
-                data_dir = plugin_data_dir(module_id)
+                data_dir = (
+                    self.data_root / module_id
+                    if self.data_root is not None
+                    else plugin_data_dir(module_id)
+                )
                 if data_dir.is_symlink():
                     raise ModuleInstallError("模块数据目录是符号链接，已拒绝清除")
                 if data_dir.exists():

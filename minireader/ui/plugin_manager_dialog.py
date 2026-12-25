@@ -23,6 +23,8 @@ from ..plugins import (
     STATUS_ERROR,
     STATUS_LOADED,
 )
+from ..modules.installer import ModuleInstaller
+from ..modules.sidecar import SidecarHost
 from ..qt import (
     QDesktopServices,
     QDialog,
@@ -33,12 +35,14 @@ from ..qt import (
     QListWidgetItem,
     QPushButton,
     QScrollArea,
+    QTabWidget,
     Qt,
     QUrl,
     QVBoxLayout,
     QWidget,
 )
 from . import theme
+from .modules_panel import ModulesPanelWidget
 
 #: 状态名到界面中文标签。核心层常量是稳定契约，这里只负责显示。
 _STATUS_LABELS = {
@@ -171,17 +175,33 @@ def _stylesheet() -> str:
 class PluginManagerDialog(QDialog):
     """列出已发现插件并执行启用 / 禁用 / 卸载 / 重新扫描。"""
 
-    def __init__(self, manager, parent=None) -> None:
+    def __init__(
+        self,
+        manager,
+        parent=None,
+        *,
+        module_installer: ModuleInstaller | None = None,
+        sidecar_host: SidecarHost | None = None,
+    ) -> None:
         super().__init__(parent)
         self.manager = manager
         self._selected_id: str | None = None
         self.setWindowTitle("MiniReader 插件管理")
         self.setModal(False)
         self.setMinimumSize(640, 400)
-        self.resize(740, 460)
+        self.resize(800, 620)
         self.setStyleSheet(_stylesheet())
 
-        root = QVBoxLayout(self)
+        outer = QVBoxLayout(self)
+        outer.setContentsMargins(0, 0, 0, 0)
+        outer.setSpacing(0)
+        self.tabs = QTabWidget(self)
+        self.tabs.setObjectName("ManagerTabs")
+        outer.addWidget(self.tabs)
+        self.legacy_page = QWidget(self.tabs)
+        self.legacy_page.setObjectName("PluginManagerLegacyPage")
+        self.tabs.addTab(self.legacy_page, "插件")
+        root = QVBoxLayout(self.legacy_page)
         root.setContentsMargins(16, 14, 16, 14)
         root.setSpacing(8)
 
@@ -299,6 +319,19 @@ class PluginManagerDialog(QDialog):
         self.close_button.clicked.connect(self.accept)
         buttons.addWidget(self.close_button)
 
+        self.module_installer = (
+            module_installer if module_installer is not None else ModuleInstaller()
+        )
+        self.sidecar_host = sidecar_host if sidecar_host is not None else SidecarHost()
+        self.modules_panel = ModulesPanelWidget(
+            self.module_installer,
+            self.sidecar_host,
+            parent=self.tabs,
+        )
+        self.modules_page = self.modules_panel
+        self.tabs.addTab(self.modules_panel, "独立模块")
+        self.modules_tab_index = self.tabs.indexOf(self.modules_panel)
+
         self._status_message = ""
         self.refresh()
 
@@ -308,9 +341,21 @@ class PluginManagerDialog(QDialog):
     def apply_theme(self) -> None:
         """Re-apply the stylesheet for the current theme palette."""
         self.setStyleSheet(_stylesheet())
+        panel = getattr(self, "modules_panel", None)
+        if panel is not None:
+            try:
+                panel.apply_theme()
+            except RuntimeError:
+                pass
 
     def refresh(self, select_id: str | None = None) -> None:
         """Rebuild the plugin list from ``manager.records`` after any operation."""
+        panel = getattr(self, "modules_panel", None)
+        if panel is not None:
+            try:
+                panel.refresh_installed()
+            except RuntimeError:
+                pass
         wanted = select_id if select_id is not None else self._selected_id
         records = list(self.manager.records.values())
         self.list.blockSignals(True)
