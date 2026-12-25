@@ -139,6 +139,7 @@ from .autoscroll import AutoScroller
 from .comic_cache import DEFAULT_CACHE_MB
 from .comic_reader import PRELOAD_RADIUS, ComicReader
 from .plugin_manager_dialog import PluginManagerDialog
+from .local_bookshelf_dialog import LocalBookshelfDialog
 from .reader import ReaderView
 from .settings_dialog import SettingsDialog
 from . import theme
@@ -719,6 +720,8 @@ class MiniWindow(QWidget):
         self._settings_dialog = None
         # 插件管理窗口（非模态）。插件入口在顶栏 🧩 的下拉里，没有常驻占位。
         self._plugin_dialog = None
+        # 本地书架窗口（非模态）：只读写宿主自己的 library.json，不依赖在线插件。
+        self._local_bookshelf_dialog = None
         self._plugins_menu = None
         # 已生效的插件入口：(plugin_id, entry_id) -> PluginEntrySpec。
         # 管理器发布/撤回入口时由 _on_plugin_entry_registered 维护。
@@ -1011,6 +1014,48 @@ class MiniWindow(QWidget):
         self._dialog_open = False
         self.refresh_opacity()
 
+    def open_local_bookshelf(self):
+        """打开（或前置）纯本地书架；打开/导入仍走宿主已有入口。"""
+        dialog = getattr(self, "_local_bookshelf_dialog", None)
+        if dialog is not None:
+            try:
+                dialog.refresh()
+                dialog.show()
+                dialog.raise_()
+                dialog.activateWindow()
+                self.refresh_opacity()
+                return dialog
+            except RuntimeError:
+                self._local_bookshelf_dialog = None
+        dialog = LocalBookshelfDialog(
+            self.library,
+            open_callback=self._open_local_bookshelf_record,
+            import_callback=self.open_dialog,
+            parent=self,
+        )
+        if getattr(self.settings, "hide_from_taskbar", False):
+            dialog.setWindowFlag(Qt.Tool, True)
+        dialog.setAttribute(Qt.WA_DeleteOnClose, True)
+        dialog.finished.connect(self._on_local_bookshelf_finished)
+        self._local_bookshelf_dialog = dialog
+        self._dialog_open = True
+        self.refresh_opacity()
+        dialog.show()
+        dialog.raise_()
+        dialog.activateWindow()
+        return dialog
+
+    def _open_local_bookshelf_record(self, record) -> bool:
+        path = str(record.get("path") or "") if isinstance(record, dict) else ""
+        if not path:
+            return False
+        return bool(self.load_path(path))
+
+    def _on_local_bookshelf_finished(self, *_args) -> None:
+        self._local_bookshelf_dialog = None
+        self._dialog_open = False
+        self.refresh_opacity()
+
     def _notify_plugins_theme(self, name: str) -> None:
         manager = getattr(self, "plugin_manager", None)
         if manager is not None:
@@ -1024,6 +1069,12 @@ class MiniWindow(QWidget):
                 dialog.apply_theme()
             except RuntimeError:
                 self._plugin_dialog = None
+        dialog = getattr(self, "_local_bookshelf_dialog", None)
+        if dialog is not None:
+            try:
+                dialog.apply_theme()
+            except RuntimeError:
+                self._local_bookshelf_dialog = None
 
     # ---- construction ----------------------------------------------------
 
@@ -2246,6 +2297,9 @@ class MiniWindow(QWidget):
         tray.showRequested.connect(self.present_window)
         tray.hideRequested.connect(self.hide_to_boss)
         tray.openRequested.connect(self.open_dialog)
+        local_shelf_signal = getattr(tray, "localBookshelfRequested", None)
+        if local_shelf_signal is not None:
+            local_shelf_signal.connect(self.open_local_bookshelf)
         tray.settingsRequested.connect(self.open_settings)
         tray.quitRequested.connect(self.quit_app)
         tray.opacityRequested.connect(self.set_opacity_percent)

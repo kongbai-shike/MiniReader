@@ -166,6 +166,7 @@ class TrayIcon(QSystemTrayIcon):
     showRequested = Signal()
     hideRequested = Signal()
     openRequested = Signal()
+    localBookshelfRequested = Signal()
     settingsRequested = Signal()
     quitRequested = Signal()
     opacityRequested = Signal(int)
@@ -188,6 +189,7 @@ class TrayIcon(QSystemTrayIcon):
         self._hide_action = self._menu.addAction("隐藏窗口", self.hideRequested.emit)
         self._menu.addSeparator()
         self._menu.addAction("打开 TXT…", self.openRequested.emit)
+        self._menu.addAction("本地书架…", self.localBookshelfRequested.emit)
         self._opacity_menu = self._menu.addMenu("不透明度")
         for preset in OPACITY_PRESETS:
             self._opacity_menu.addAction(f"{preset}%", lambda p=preset: self.opacityRequested.emit(p))
