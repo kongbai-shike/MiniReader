@@ -41,6 +41,12 @@ Consequences:
 * unload / error removes every module under the synthetic namespace from
   ``sys.modules`` so a later load executes the files afresh.
 
+For bundled plugins whose canonical ``minireader.plugins.builtin.<id>``
+package is not already loaded, the manager also registers that public alias
+for the synthetic modules.  Lazy UI imports using the canonical absolute
+path therefore reuse the same classes/modules instead of executing the
+package a second time.  The alias is removed together with the runtime.
+
 Entry / theme registrations
 ---------------------------
 The manager keeps the declarations a plugin makes through ``PluginContext``.
@@ -234,6 +240,11 @@ class PluginManager:
         self._theme_callbacks: dict[str, list[Callable[..., Any]]] = {}
         # Synthetic module namespace used by each loaded plugin.
         self._namespaces: dict[str, str] = {}
+        # Builtin plugins may also be addressed by their canonical package
+        # name (for example when their lazily imported UI calls
+        # ``import_module("minireader.plugins.builtin.<id>.ui...")``).  When
+        # that name was free at load time we alias it to the same modules.
+        self._canonical_aliases: dict[str, str] = {}
 
     # ------------------------------------------------------------------
     # small helpers
@@ -300,6 +311,29 @@ class PluginManager:
         prefix = namespace + "."
         for name in [n for n in sys.modules if n == namespace or n.startswith(prefix)]:
             sys.modules.pop(name, None)
+
+    @staticmethod
+    def _purge_canonical_alias(canonical: str | None) -> None:
+        """Remove aliases installed for a running builtin plugin, if any."""
+        if not canonical:
+            return
+        prefix = canonical + "."
+        removed = [
+            (name, module)
+            for name, module in list(sys.modules.items())
+            if name == canonical or name.startswith(prefix)
+        ]
+        for name, _module in removed:
+            sys.modules.pop(name, None)
+        if not removed:
+            return
+        parent_name, _, child = canonical.rpartition(".")
+        parent = sys.modules.get(parent_name)
+        if parent is not None and getattr(parent, child, None) is removed[0][1]:
+            try:
+                delattr(parent, child)
+            except AttributeError:
+                pass
 
     def _forget(self, record: PluginRecord) -> None:
         """Drop runtime state for a record that disappeared from disk."""
@@ -413,7 +447,50 @@ class PluginManager:
                 f"entry point {manifest.entry!r} must return a plugin object with a "
                 "callable on_load(ctx) method"
             )
+        self._install_canonical_aliases(record, namespace, plugin_dir)
         return instance
+
+    @staticmethod
+    def _canonical_package_name(record: PluginRecord, plugin_dir: Path) -> str | None:
+        """Canonical import name of a bundled plugin, when this is the real tree."""
+        if record.source != "builtin":
+            return None
+        builtin_root = (Path(__file__).resolve().parent / "builtin").resolve()
+        try:
+            relative = plugin_dir.resolve().relative_to(builtin_root)
+        except ValueError:
+            return None
+        name = relative.name
+        if len(relative.parts) != 1 or name != record.manifest.id or not name.isidentifier():
+            return None
+        return f"{__package__}.builtin.{name}"
+
+    def _install_canonical_aliases(
+        self, record: PluginRecord, namespace: str, plugin_dir: Path
+    ) -> None:
+        """Let canonical absolute imports reuse this plugin's loaded modules.
+
+        Bundled plugins are still executed under a private synthetic package
+        for lifecycle isolation.  Their lazy UI modules, however, import each
+        other by the canonical package path.  Without this alias Python would
+        execute every model/helper twice (once under each package name) and
+        classes such as ``OnlineBookMeta`` would have two incompatible
+        identities.  Only an entirely free canonical package is claimed; if
+        the host already imported it normally we never overwrite that copy.
+        """
+        canonical = self._canonical_package_name(record, plugin_dir)
+        if canonical is None:
+            return
+        if any(
+            name == canonical or name.startswith(canonical + ".")
+            for name in sys.modules
+        ):
+            return
+        prefix = namespace + "."
+        for name, module in list(sys.modules.items()):
+            if name == namespace or name.startswith(prefix):
+                sys.modules[canonical + name[len(namespace):]] = module
+        self._canonical_aliases[record.manifest.id] = canonical
 
     # ------------------------------------------------------------------
     # PluginContext wiring
@@ -535,7 +612,9 @@ class PluginManager:
         self._entries.pop(pid, None)
         self._theme_callbacks.pop(pid, None)
         namespace = self._namespaces.pop(pid, None)
+        canonical = self._canonical_aliases.pop(pid, None)
         self._purge_namespace(namespace)
+        self._purge_canonical_alias(canonical)
         record.instance = None
         record.context = None
         record.enabled = False
