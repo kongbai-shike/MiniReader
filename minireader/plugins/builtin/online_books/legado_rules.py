@@ -4230,19 +4230,16 @@ def legado_explore(
         js_state=state,
     )
     root = _parse_root(text)
-    for rule in candidates:
-        results = _extract_explore_results(
-            rule,
-            root,
-            final_url,
-            source=source,
-            js_state=state,
-            http_client=http_client,
-            page=page,
-        )
-        if results:
-            return results
-    return []
+    results = _extract_explore_results(
+        candidates[0],
+        root,
+        final_url,
+        source=source,
+        js_state=state,
+        http_client=http_client,
+        page=page,
+    )
+    return results
 
 
 def parse_login_ui(

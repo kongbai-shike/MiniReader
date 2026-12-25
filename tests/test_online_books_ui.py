@@ -993,6 +993,50 @@ class OnlineBooksDialogTests(unittest.TestCase):
         self._app.processEvents()
         self.assertTrue(fresh._closed)
 
+    def test_local_books_appear_on_shelf_isolated_from_online_store(self) -> None:
+        window, _manager, plugin = self._create_host()
+        with tempfile.TemporaryDirectory() as tmp:
+            local_file = Path(tmp) / "external_novel.txt"
+            local_file.write_text("第一章 开端\n\n这是外部导入的本地小说内容。\n", encoding="utf-8")
+
+            dialog = self._open_dialog(window)
+            try:
+                self.assertEqual(dialog.shelf_list.count(), 0)
+                self.assertTrue(dialog.add_local_book(str(local_file)))
+                self.assertEqual(dialog.shelf_list.count(), 1)
+                row_text = dialog.shelf_list.item(0).text()
+                self.assertIn("[本地]", row_text)
+                self.assertIn("external_novel", row_text)
+                self.assertIn("本地 1 本", dialog.shelf_summary_label.text())
+
+                # Online shelf_store must NOT contain the local book.
+                self.assertEqual(plugin.shelf_store.list_shelf_entries(), [])
+
+                # Filter modes work.
+                online_idx = dialog.shelf_filter_combo.findData("online")
+                local_idx = dialog.shelf_filter_combo.findData("local")
+                all_idx = dialog.shelf_filter_combo.findData("all")
+                dialog.shelf_filter_combo.setCurrentIndex(online_idx)
+                self._app.processEvents()
+                self.assertEqual(dialog.shelf_list.count(), 0)
+                dialog.shelf_filter_combo.setCurrentIndex(local_idx)
+                self._app.processEvents()
+                self.assertEqual(dialog.shelf_list.count(), 1)
+                dialog.shelf_filter_combo.setCurrentIndex(all_idx)
+                self._app.processEvents()
+                self.assertEqual(dialog.shelf_list.count(), 1)
+
+                # Removing a local book drops only the index record, never the file on disk.
+                dialog.shelf_list.setCurrentRow(0)
+                dialog.shelf_remove_btn.click()
+                self._app.processEvents()
+                self.assertEqual(dialog.shelf_list.count(), 0)
+                self.assertEqual(window.library.books, [])
+                self.assertTrue(local_file.is_file())
+            finally:
+                dialog.close()
+                self._app.processEvents()
+
 
 if __name__ == "__main__":
     unittest.main()

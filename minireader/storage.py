@@ -542,6 +542,13 @@ class Library:
                 return b
         return None
 
+    def remove(self, ident: str) -> bool:
+        """Drop a book index record without touching the file on disk."""
+        target = str(ident or "")
+        before = len(self.books)
+        self.books = [b for b in self.books if str(b.get("id") or "") != target]
+        return len(self.books) < before
+
 
 @dataclass
 class ProgressStore:

@@ -113,6 +113,9 @@ class LegadoLoginDialog(QDialog):
         self._current_token = ""
         self._login_running = False
         self._threads: dict[str, _LoginActionTask] = {}
+        # Values are captured for the exact action that was launched, so a
+        # later form edit cannot defeat result redaction while it is running.
+        self._action_values: dict[str, dict[str, Any]] = {}
         self._browser_cookies: dict[tuple[str, str], str] = {}
         self._cookie_buffer: list[tuple[str, str]] = []
 
@@ -635,7 +638,7 @@ class LegadoLoginDialog(QDialog):
             if str(field.get("type") or "").lower() != "password":
                 continue
             secret = str(values.get(str(field.get("name") or ""), "") or "")
-            if len(secret) >= 2:
+            if secret:
                 output = output.replace(secret, "***")
         pasted_cookie = self.cookie_input.text().strip()
         if len(pasted_cookie) >= 8:
@@ -649,6 +652,7 @@ class LegadoLoginDialog(QDialog):
         action = str(field.get("action") or field.get("name") or "").strip()
         self._task_seq += 1
         token = f"login-{self._task_seq}"
+        self._action_values[token] = values
         self._current_token = token
         self._login_running = True
         self._set_status("正在执行登录操作，请稍候…")
@@ -678,8 +682,9 @@ class LegadoLoginDialog(QDialog):
         else:
             ok = bool(result)
             message = "登录操作已完成。" if ok else "登录操作失败。"
-        # The adapter redacts secrets; redact the UI form again as a safety net.
-        values = self._collect_form_values()
+        # The adapter redacts secrets; redact with the values that were sent
+        # as a second safety net even if the form was edited in the meantime.
+        values = self._action_values.get(token, {})
         message = self._redact_action_text(message, values)
         self._set_status(message, error=not ok)
         if ok:
@@ -690,7 +695,7 @@ class LegadoLoginDialog(QDialog):
             return
         self._login_running = False
         self._update_action_states()
-        safe = self._redact_action_text(message, self._collect_form_values())
+        safe = self._redact_action_text(message, self._action_values.get(token, {}))
         self._set_status(f"登录操作失败：{safe}", error=True)
 
     def _on_action_thread_finished(self, token: str, thread: Any) -> None:
@@ -747,6 +752,7 @@ class LegadoLoginDialog(QDialog):
             self._closed = True
             self._current_token = ""
             self._login_running = False
+            self._action_values.clear()
             threads = list(self._threads.items())
             self._threads.clear()
             for _token, thread in threads:

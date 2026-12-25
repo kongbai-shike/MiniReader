@@ -14,10 +14,12 @@ Qt 6（PySide6）上运行；文件内不出现任何具体的 Qt 绑定名称�
 from __future__ import annotations
 
 import logging
+import os
 import time
 from collections.abc import Callable, Mapping
 from typing import Any
 
+from minireader.core.formats import dialog_filters
 from minireader.plugins.builtin.online_books.models import OnlineBookMeta
 from minireader.ui import theme
 from minireader.ui.legado_sources_widget import LegadoSourcesWidget
@@ -25,6 +27,7 @@ from minireader.qt import (
     QCheckBox,
     QComboBox,
     QDesktopServices,
+    QFileDialog,
     QFormLayout,
     QFrame,
     QGridLayout,
@@ -162,7 +165,7 @@ class OnlineBooksDialog(QWidget):
         self._opening = False
 
         # ---- shelf / history state
-        self._shelf_entries: list[Any] = []
+        self._shelf_entries: list[dict[str, Any]] = []
         self._history_entries: list[Any] = []
         self._filling_shelf = False
         self._filling_history = False
@@ -182,6 +185,11 @@ class OnlineBooksDialog(QWidget):
         self._explore_active_category: dict[str, Any] | None = None
         self._explore_page = 1
         self._explore_busy = False
+        # Async request generations: a result is only allowed to update the UI
+        # when it still belongs to the latest request for that part of the view.
+        self._explore_sources_seq = 0
+        self._explore_categories_seq = 0
+        self._explore_results_seq = 0
 
         self._build_ui()
         self.apply_theme()
@@ -395,10 +403,20 @@ class OnlineBooksDialog(QWidget):
         layout = QVBoxLayout(page)
         layout.setContentsMargins(12, 12, 12, 12)
         layout.setSpacing(8)
+        top = QHBoxLayout()
+        top.setSpacing(8)
         self.shelf_summary_label = QLabel("收藏的书籍保存在插件独立数据目录，不写入本地书库。")
         self.shelf_summary_label.setObjectName("MutedText")
         self.shelf_summary_label.setWordWrap(True)
-        layout.addWidget(self.shelf_summary_label)
+        top.addWidget(self.shelf_summary_label, 1)
+        self.shelf_filter_combo = QComboBox()
+        self.shelf_filter_combo.setObjectName("ShelfFilterCombo")
+        self.shelf_filter_combo.addItem("全部书籍", "all")
+        self.shelf_filter_combo.addItem("在线书籍", "online")
+        self.shelf_filter_combo.addItem("本地书库", "local")
+        self.shelf_filter_combo.currentIndexChanged.connect(lambda _idx=0: self._refresh_shelf())
+        top.addWidget(self.shelf_filter_combo)
+        layout.addLayout(top)
         self.shelf_list = QListWidget()
         self.shelf_list.setObjectName("ShelfList")
         self.shelf_list.currentRowChanged.connect(self._on_shelf_selection_changed)
@@ -406,12 +424,15 @@ class OnlineBooksDialog(QWidget):
         layout.addWidget(self.shelf_list, 1)
         actions = QHBoxLayout()
         actions.setSpacing(8)
+        self.shelf_import_local_btn = self._button("导入本地书…", name="ShelfImportLocalButton")
+        self.shelf_import_local_btn.clicked.connect(self._on_shelf_import_local)
         self.shelf_refresh_btn = self._button("刷新", name="ShelfRefreshButton")
         self.shelf_continue_btn = self._button("继续阅读", primary=True, name="ShelfContinueButton")
         self.shelf_remove_btn = self._button("移出书架", name="ShelfRemoveButton")
         self.shelf_refresh_btn.clicked.connect(self._refresh_shelf)
         self.shelf_continue_btn.clicked.connect(self._on_shelf_continue)
         self.shelf_remove_btn.clicked.connect(self._on_shelf_remove)
+        actions.addWidget(self.shelf_import_local_btn)
         actions.addWidget(self.shelf_refresh_btn)
         actions.addStretch(1)
         actions.addWidget(self.shelf_continue_btn)
@@ -1539,20 +1560,89 @@ class OnlineBooksDialog(QWidget):
         self._start_task("open", work, done, failed)
 
     # =============================================================== shelf
+    def _host_window(self) -> Any:
+        parent = self.parent()
+        if parent is not None and (
+            hasattr(parent, "library") or callable(getattr(parent, "load_path", None))
+        ):
+            return parent
+        return None
+
+    def _host_library(self) -> Any:
+        host = self._host_window()
+        return getattr(host, "library", None) if host is not None else None
+
+    def _local_shelf_records(self) -> list[dict]:
+        library = self._host_library()
+        books = getattr(library, "books", None) if library is not None else None
+        if not isinstance(books, list):
+            return []
+        return [b for b in books if isinstance(b, dict) and b.get("path")]
+
+    def _format_local_shelf_row(self, record: Mapping[str, Any]) -> str:
+        path = str(record.get("path") or "")
+        title = str(record.get("title") or os.path.basename(path) or "未命名书籍")
+        pieces = [f"[本地] {title}"]
+        ext = os.path.splitext(path)[1].lstrip(".").upper()
+        if ext:
+            pieces.append(ext)
+        book_key = str(record.get("id") or "")
+        host = self._host_window()
+        progress_store = getattr(host, "progress", None) if host is not None else None
+        total_chapters = int(record.get("chapters", 0) or 0)
+        prog = None
+        if progress_store is not None and book_key:
+            try:
+                prog = progress_store.get(book_key)
+            except Exception:  # noqa: BLE001
+                prog = None
+        if prog is not None and int(getattr(prog, "chapter", 0) or 0) >= 0 and (
+            getattr(prog, "chapter", 0) or getattr(prog, "offset", 0)
+        ):
+            ch_idx = int(getattr(prog, "chapter", 0) or 0) + 1
+            if total_chapters > 0:
+                pieces.append(f"读到第 {ch_idx}/{total_chapters} 章")
+            else:
+                pieces.append(f"读到第 {ch_idx} 章")
+        elif total_chapters > 0:
+            pieces.append(f"共 {total_chapters} 章")
+        if path and not os.path.exists(path):
+            pieces.append("文件已移动或缺失")
+        return " · ".join(pieces)
+
     def _refresh_shelf(self) -> None:
         store = getattr(self.plugin, "shelf_store", None)
-        entries: list[Any] = []
+        online_entries: list[Any] = []
         error = ""
         if store is not None:
             try:
-                entries = list(store.list_shelf_entries() or [])
+                online_entries = list(store.list_shelf_entries() or [])
             except Exception as exc:  # noqa: BLE001
                 error = str(exc)
-        self._shelf_entries = entries
+        local_records = self._local_shelf_records()
+        filter_mode = "all"
+        if hasattr(self, "shelf_filter_combo"):
+            filter_mode = str(self.shelf_filter_combo.currentData() or "all")
+
+        combined: list[dict[str, Any]] = []
+        if filter_mode in ("all", "online"):
+            for entry in online_entries:
+                combined.append({"kind": "online", "entry": entry})
+        if filter_mode in ("all", "local"):
+            for record in local_records:
+                combined.append({"kind": "local", "record": record})
+
+        self._shelf_entries = combined
         self._filling_shelf = True
         self.shelf_list.blockSignals(True)
         self.shelf_list.clear()
-        for entry in entries:
+        for row_data in combined:
+            if row_data["kind"] == "local":
+                self.shelf_list.addItem(
+                    QListWidgetItem(self._format_local_shelf_row(row_data["record"]))
+                )
+                continue
+            entry = row_data["entry"]
             meta = OnlineBookMeta.from_dict(_rec_get(entry, "book", entry))
             author = meta.author or "佚名"
             pieces = [meta.title or meta.remote_id, author, self._channel_display_name(meta.channel_id)]
@@ -1570,10 +1660,19 @@ class OnlineBooksDialog(QWidget):
             self.shelf_list.addItem(QListWidgetItem(" · ".join(pieces)))
         self.shelf_list.blockSignals(False)
         self._filling_shelf = False
-        self.shelf_summary_label.setText(
-            f"收藏的书籍保存在插件独立数据目录（共 {len(entries)} 本），不写入本地书库。"
-        )
-        if entries:
+
+        online_count = len(online_entries)
+        local_count = len(local_records)
+        if local_count == 0 and filter_mode == "all":
+            self.shelf_summary_label.setText(
+                f"收藏的书籍保存在插件独立数据目录（共 {online_count} 本），不写入本地书库。"
+            )
+        else:
+            self.shelf_summary_label.setText(
+                f"共 {len(combined)} 本（在线 {online_count} 本 · 本地 {local_count} 本）"
+                "· 在线收藏与本地书库独立存储。"
+            )
+        if combined:
             self.shelf_list.setCurrentRow(0)
         if error:
             self._set_status(self.shelf_status_label, f"读取书架失败：{error}", error=True)
@@ -1586,6 +1685,44 @@ class OnlineBooksDialog(QWidget):
         valid = bool(0 <= row < len(self._shelf_entries)) and not self._opening
         self.shelf_continue_btn.setEnabled(valid)
         self.shelf_remove_btn.setEnabled(valid)
+        if hasattr(self, "shelf_import_local_btn"):
+            host = self._host_window()
+            self.shelf_import_local_btn.setEnabled(
+                callable(getattr(host, "load_path", None)) and not self._opening
+            )
+
+    def add_local_book(self, path: str) -> bool:
+        """Open a local book via the host window so it is recorded on the shelf."""
+        host = self._host_window()
+        loader = getattr(host, "load_path", None) if host is not None else None
+        if not callable(loader):
+            self._set_status(self.shelf_status_label, "当前窗口不支持导入本地书籍。", error=True)
+            return False
+        target = str(path or "").strip()
+        if not target or not os.path.exists(target):
+            self._set_status(self.shelf_status_label, f"本地文件不存在：{target}", error=True)
+            return False
+        ok = bool(loader(target))
+        self._refresh_shelf()
+        if ok:
+            self._set_status(
+                self.shelf_status_label,
+                f"已导入并打开本地书籍：《{os.path.basename(target)}》",
+            )
+        else:
+            self._set_status(
+                self.shelf_status_label,
+                f"无法打开本地书籍：{os.path.basename(target)}",
+                error=True,
+            )
+        return ok
+
+    def _on_shelf_import_local(self) -> None:
+        path, _selected = QFileDialog.getOpenFileName(
+            self, "导入本地书籍到书架", os.path.expanduser("~"), dialog_filters()
+        )
+        if path:
+            self.add_local_book(path)
 
     def _on_shelf_selection_changed(self, _row: int) -> None:
         self._update_shelf_buttons()
@@ -1597,14 +1734,55 @@ class OnlineBooksDialog(QWidget):
         row = self.shelf_list.currentRow()
         if not (0 <= row < len(self._shelf_entries)) or self._opening:
             return
-        meta = OnlineBookMeta.from_dict(_rec_get(self._shelf_entries[row], "book", self._shelf_entries[row]))
+        row_data = self._shelf_entries[row]
+        if row_data["kind"] == "local":
+            record = row_data["record"]
+            path = str(record.get("path") or "")
+            title = str(record.get("title") or os.path.basename(path))
+            host = self._host_window()
+            loader = getattr(host, "load_path", None) if host is not None else None
+            if not callable(loader):
+                self._set_status(self.shelf_status_label, "当前窗口无法打开本地书籍。", error=True)
+                return
+            if not path or not os.path.exists(path):
+                self._set_status(self.shelf_status_label, f"本地文件不存在或已移动：《{title}》", error=True)
+                return
+            if loader(path):
+                self._refresh_shelf()
+                self._set_status(self.shelf_status_label, f"已打开本地书籍：《{title}》")
+            else:
+                self._set_status(self.shelf_status_label, f"打开本地书籍失败：《{title}》", error=True)
+            return
+        entry = row_data["entry"]
+        meta = OnlineBookMeta.from_dict(_rec_get(entry, "book", entry))
         self._request_open(meta, source="shelf", restore_progress=True)
 
     def _on_shelf_remove(self) -> None:
         row = self.shelf_list.currentRow()
         if not (0 <= row < len(self._shelf_entries)):
             return
-        meta = OnlineBookMeta.from_dict(_rec_get(self._shelf_entries[row], "book", self._shelf_entries[row]))
+        row_data = self._shelf_entries[row]
+        if row_data["kind"] == "local":
+            record = row_data["record"]
+            book_key = str(record.get("id") or "")
+            title = str(record.get("title") or os.path.basename(str(record.get("path") or "")))
+            library = self._host_library()
+            remover = getattr(library, "remove", None) if library is not None else None
+            if not callable(remover):
+                self._set_status(self.shelf_status_label, "当前书库不支持移出本地书籍。", error=True)
+                return
+            ok = bool(remover(book_key))
+            saver = getattr(library, "save", None)
+            if ok and callable(saver):
+                saver()
+            self._refresh_shelf()
+            if ok:
+                self._set_status(self.shelf_status_label, f"已从书架移出本地书籍：《{title}》（不会删除硬盘文件）")
+            else:
+                self._set_status(self.shelf_status_label, f"移出书架失败：《{title}》可能已不在书库中。", error=True)
+            return
+        entry = row_data["entry"]
+        meta = OnlineBookMeta.from_dict(_rec_get(entry, "book", entry))
         title = meta.title or meta.remote_id
         try:
             ok = bool(self.plugin.remove_from_shelf(meta.id))
@@ -2143,7 +2321,7 @@ class OnlineBooksDialog(QWidget):
         self.explore_shelf_btn.setEnabled(selected and not busy)
         self.explore_read_btn.setEnabled(selected and not busy)
         self.explore_prev_btn.setEnabled(
-            not busy and self._explore_page > 1 and bool(self._explore_results)
+            not busy and self._explore_page > 1
         )
         self.explore_next_btn.setEnabled(not busy and bool(self._explore_results))
 
@@ -2156,13 +2334,15 @@ class OnlineBooksDialog(QWidget):
         if self._closed:
             return
         previous = self._explore_source_id
+        self._explore_sources_seq += 1
+        seq = self._explore_sources_seq
         self._set_explore_message("正在加载可用的发现书源…")
 
         def work() -> Any:
             return self._explore_api("list_legado_explore_sources")() or []
 
         def done(result: Any) -> None:
-            if self._closed:
+            if self._closed or seq != self._explore_sources_seq:
                 return
             rows: list[dict[str, str]] = []
             try:
@@ -2181,7 +2361,8 @@ class OnlineBooksDialog(QWidget):
                 for row in rows:
                     self.explore_source_combo.addItem(row["name"], row["source_id"])
                 ids = [row["source_id"] for row in rows]
-                target = previous if previous in ids else (ids[0] if ids else "")
+                preferred = self._explore_source_id or previous
+                target = preferred if preferred in ids else (ids[0] if ids else "")
                 if target:
                     index = self.explore_source_combo.findData(target)
                     if index >= 0:
@@ -2192,6 +2373,8 @@ class OnlineBooksDialog(QWidget):
                 self._explore_source_id = target
                 self._load_explore_categories(target)
             else:
+                self._explore_categories_seq += 1
+                self._explore_results_seq += 1
                 self._explore_source_id = ""
                 self._explore_active_category = None
                 self._explore_page = 1
@@ -2203,7 +2386,7 @@ class OnlineBooksDialog(QWidget):
                 self._set_explore_message("没有可用的发现书源；请先在 Legado 书源中启用带 exploreUrl 的规则。")
 
         def failed(message: str) -> None:
-            if self._closed:
+            if self._closed or seq != self._explore_sources_seq:
                 return
             self._set_explore_message(f"加载发现书源失败：{message}", error=True)
 
@@ -2216,6 +2399,8 @@ class OnlineBooksDialog(QWidget):
         if self._closed:
             return
         sid = str(self.explore_source_combo.itemData(index) or "") if index >= 0 else ""
+        self._explore_categories_seq += 1
+        self._explore_results_seq += 1
         self._explore_source_id = sid
         self._explore_active_category = None
         self._explore_page = 1
@@ -2230,13 +2415,26 @@ class OnlineBooksDialog(QWidget):
     def _load_explore_categories(self, source_id: str) -> None:
         if self._closed or not source_id:
             return
+        self._explore_categories_seq += 1
+        seq = self._explore_categories_seq
+        self._explore_active_category = None
+        self._explore_page = 1
+        self._explore_categories = []
+        self.explore_category_list.clear()
+        self.explore_page_label.setText("第 1 页")
+        self._explore_busy = False
+        self._clear_explore_results()
         self._set_explore_message("正在加载发现分类…")
 
         def work() -> Any:
             return self._explore_api("get_legado_explore_categories")(source_id) or []
 
         def done(result: Any) -> None:
-            if self._closed or source_id != self._explore_source_id:
+            if (
+                self._closed
+                or seq != self._explore_categories_seq
+                or source_id != self._explore_source_id
+            ):
                 return
             rows: list[dict[str, Any]] = []
             try:
@@ -2270,7 +2468,11 @@ class OnlineBooksDialog(QWidget):
                 self._set_explore_message("当前书源没有可用的发现分类。")
 
         def failed(message: str) -> None:
-            if self._closed or source_id != self._explore_source_id:
+            if (
+                self._closed
+                or seq != self._explore_categories_seq
+                or source_id != self._explore_source_id
+            ):
                 return
             self._explore_categories = []
             self.explore_category_list.clear()
@@ -2294,6 +2496,8 @@ class OnlineBooksDialog(QWidget):
     def _load_explore_results(self) -> None:
         if self._closed or self._explore_active_category is None:
             return
+        self._explore_results_seq += 1
+        seq = self._explore_results_seq
         sid = self._explore_source_id
         category = self._explore_active_category
         category_url = str(category.get("url") or "")
@@ -2310,7 +2514,7 @@ class OnlineBooksDialog(QWidget):
             ) or []
 
         def done(result: Any) -> None:
-            if self._closed:
+            if self._closed or seq != self._explore_results_seq:
                 return
             if sid != self._explore_source_id or self._explore_active_category is not category:
                 return
@@ -2341,7 +2545,7 @@ class OnlineBooksDialog(QWidget):
             self._update_explore_buttons()
 
         def failed(message: str) -> None:
-            if self._closed:
+            if self._closed or seq != self._explore_results_seq:
                 return
             if sid != self._explore_source_id or self._explore_active_category is not category:
                 return

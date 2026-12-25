@@ -33,7 +33,12 @@ from ..legado_rules import (
     _whole_js_directive,
 )
 from ..legado_js import build_js_state, eval_js
-from ..legado_sessions import LegadoSessionStore, normalize_cookie_url, strip_secrets
+from ..legado_sessions import (
+    LegadoSessionStore,
+    is_secret_key,
+    normalize_cookie_url,
+    strip_secrets,
+)
 from ..legado_store import JS_UNSUPPORTED_REASON, LegadoSourceRecord, LegadoSourceStore
 from ..models import OnlineBookMeta, OnlineChapter
 
@@ -989,10 +994,7 @@ class LegadoChannelAdapter(ChannelAdapter):
         self.session_store.update(
             record.source_id, cookies=existing, replace_cookies=True
         )
-        if getattr(client, "cookie_jar", None) is not None:
-            self._sync_session_after_call(record, state)
-        else:
-            self._sync_session_after_call(record, state)
+        self._sync_session_after_call(record, state)
 
     def clear_source_session(self, source_id: str) -> None:
         sid = str(source_id or "").strip()
@@ -1034,19 +1036,21 @@ class LegadoChannelAdapter(ChannelAdapter):
         return ui
 
     @staticmethod
-    def _redact_login_values(text: str, form_values: Mapping[str, Any] | None) -> str:
+    def _redact_login_values(
+        text: str,
+        form_values: Mapping[str, Any] | None,
+        *,
+        secret_keys: Any = (),
+    ) -> str:
         output = str(text or "")
         if not isinstance(form_values, Mapping):
             return output
+        extra = {str(key) for key in (secret_keys or ())}
         for key, value in form_values.items():
-            normalized = str(key).lower().replace("-", "").replace("_", "")
-            if not (
-                "password" in normalized
-                or normalized in ("passwd", "pwd", "pass", "passcode")
-            ):
+            if not (is_secret_key(key) or str(key) in extra):
                 continue
             secret = str(value or "")
-            if len(secret) >= 2:
+            if secret:
                 output = output.replace(secret, "***")
         return output
 
@@ -1085,6 +1089,29 @@ class LegadoChannelAdapter(ChannelAdapter):
                 for k, v in form_values.items()
                 if isinstance(v, (str, int, float, bool)) or v is None
             }
+        # A dynamic login form may call its password field "credential" or
+        # "token".  The UI knows its type; use those names as well as the
+        # conventional password-like names when scrubbing persisted state.
+        password_names: set[str] = set()
+        try:
+            ui_fields = parse_login_ui(
+                raw,
+                http_client=self._source_client(record),
+                js_state=state,
+            )
+            for field in ui_fields:
+                if str(field.get("type") or "").lower() == "password":
+                    field_name = str(field.get("name") or "")
+                    if field_name:
+                        password_names.add(field_name)
+        except Exception:  # noqa: BLE001 - malformed optional UI must not block login
+            logger.debug("无法解析 Legado 登录表单的密码字段", exc_info=True)
+        secret_values = tuple(
+            str(value)
+            for key, value in safe_form.items()
+            if value not in (None, "")
+            and (is_secret_key(key) or key in password_names)
+        )
         variables: dict[str, Any] = {
             "form": safe_form,
             "formValues": safe_form,
@@ -1120,16 +1147,33 @@ class LegadoChannelAdapter(ChannelAdapter):
             )
             ok = True
         except Exception as exc:  # noqa: BLE001 - report action failures to the caller
-            error_message = self._redact_login_values(_error_text(exc), form_values)
+            error_message = self._redact_login_values(
+                _error_text(exc), safe_form, secret_keys=password_names
+            )
         finally:
-            cleaned = strip_secrets(state.source_info.get("loginInfo"))
+            cleaned = strip_secrets(
+                state.source_info.get("loginInfo"),
+                extra_keys=password_names,
+                secret_values=secret_values,
+            )
             state.source_info["loginInfo"] = cleaned if isinstance(cleaned, dict) else {}
+            header_clean = strip_secrets(
+                {"loginHeader": state.source_info.get("loginHeader") or ""},
+                secret_values=secret_values,
+            )
+            state.source_info["loginHeader"] = (
+                str(header_clean.get("loginHeader") or "")
+                if isinstance(header_clean, dict)
+                else ""
+            )
         try:
             self._sync_session_after_call(record, state)
         except Exception:  # noqa: BLE001
             logger.warning("无法保存 Legado 登录会话状态")
         logs = [
-            self._redact_login_values(str(line), form_values)
+            self._redact_login_values(
+                str(line), safe_form, secret_keys=password_names
+            )
             for line in state.logs[start_logs:]
         ]
         if ok:

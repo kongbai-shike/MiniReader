@@ -21,8 +21,19 @@ from typing import Any, Mapping
 SESSION_FILENAME = "legado_sessions.json"
 SESSION_VERSION = 1
 _SECRET_KEYS = frozenset({
-    "password", "passwd", "pwd", "pass", "passcode", "userpassword",
+    "password", "passwd", "pwd", "pass", "passcode", "passphrase",
+    "userpassword", "loginpassword",
 })
+_SECRET_KEY_SUFFIXES = ("password", "passwd", "passcode", "passphrase", "pwd")
+
+
+def is_secret_key(key: Any) -> bool:
+    """Return whether a login-info key conventionally carries a password."""
+    name = str(key or "")
+    normalized = name.strip().lower().replace("-", "").replace("_", "")
+    if normalized in _SECRET_KEYS or normalized.endswith(_SECRET_KEY_SUFFIXES):
+        return True
+    return "密码" in name or "口令" in name
 
 
 def _empty_state() -> dict[str, Any]:
@@ -47,25 +58,60 @@ def _jsonable(value: Any, *, _depth: int = 0) -> Any:
     return str(value)
 
 
-def strip_secrets(value: Any) -> Any:
+def _contains_secret(value: str, secrets: tuple[str, ...]) -> bool:
+    for secret in secrets:
+        if value == secret or (len(secret) >= 3 and secret in value):
+            return True
+    return False
+
+
+def strip_secrets(
+    value: Any,
+    *,
+    extra_keys: Any = (),
+    secret_values: Any = (),
+) -> Any:
     """Return JSON-safe data with password-like keys removed recursively.
 
     Tokens and cookies are not removed here: cookies are the explicit purpose of
     the session file, and OAuth/loginInfo tokens are required to resume a
     session.  Only reusable passwords are prohibited from persistence/logging.
     """
+    extra = {str(key) for key in (extra_keys or ())}
+    secrets = tuple(
+        str(item)
+        for item in (secret_values or ())
+        if isinstance(item, (str, int, float)) and str(item)
+    )
+    result = _strip_value(value, extra, secrets)
+    return "" if result is _OMIT else result
+
+
+def _strip_value(value: Any, extra_keys: set[str], secrets: tuple[str, ...]) -> Any:
     if isinstance(value, Mapping):
         result: dict[str, Any] = {}
         for key, item in value.items():
             name = str(key)
-            normalized = name.strip().lower().replace("-", "").replace("_", "")
-            if normalized in _SECRET_KEYS or normalized.endswith("password"):
+            if is_secret_key(name) or name in extra_keys:
                 continue
-            result[name] = strip_secrets(item)
+            cleaned = _strip_value(item, extra_keys, secrets)
+            if cleaned is _OMIT:
+                continue
+            result[name] = cleaned
         return result
     if isinstance(value, (list, tuple, set, frozenset)):
-        return [strip_secrets(item) for item in value]
+        cleaned_items = []
+        for item in value:
+            cleaned = _strip_value(item, extra_keys, secrets)
+            if cleaned is not _OMIT:
+                cleaned_items.append(cleaned)
+        return cleaned_items
+    if isinstance(value, str) and secrets and _contains_secret(value, secrets):
+        return _OMIT
     return value
+
+
+_OMIT = object()
 
 
 @dataclass
