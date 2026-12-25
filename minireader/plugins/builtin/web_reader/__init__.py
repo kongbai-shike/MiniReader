@@ -1,8 +1,8 @@
 """摸鱼网页小窗：纯 Python 插件壳，WebEngine 界面按需动态加载。
 
-这个包（以及 ``minireader/plugins/`` 下的核心/插件代码）不导入 Qt 或
-QtWebEngine。真正需要图形界面的 ``WebReaderDialog`` 位于
-``minireader.ui.web_reader_dialog``，只在插件入口被点击时导入。
+这个包的纯 Python 部分不导入 Qt 或 QtWebEngine。真正需要图形界面的
+``WebReaderDialog`` 位于本包的 ``ui.web_reader_dialog`` 子模块，只在插件
+入口被点击时导入；顶层 ``__init__`` 不加载 ``ui/``。
 """
 
 from .plugin import (

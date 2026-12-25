@@ -782,7 +782,22 @@ class OnlineBooksPurePythonTests(unittest.TestCase):
         forbidden = {"PySide6", "PyQt5", "PyQt6", "PySide2", "minireader.qt"}
         py_files = sorted(PLUGIN_PACKAGE.rglob("*.py"))
         self.assertTrue(py_files)
-        for path in py_files:
+        ui_packages = (
+            PLUGIN_PACKAGE / "builtin" / "online_books" / "ui",
+            PLUGIN_PACKAGE / "builtin" / "web_reader" / "ui",
+        )
+        for ui_dir in ui_packages:
+            self.assertIn(ui_dir / "__init__.py", py_files)
+            self.assertTrue(any(path.parent == ui_dir for path in py_files))
+        # Only the explicitly on-demand plugin ui/ packages may import host
+        # Qt/UI. Every other module under minireader/plugins (including package
+        # initializers and core) is still checked recursively.
+        non_ui_files = [
+            path for path in py_files
+            if not any(ui_dir in path.parents for ui_dir in ui_packages)
+        ]
+        self.assertTrue(non_ui_files)
+        for path in non_ui_files:
             relative = path.relative_to(REPO_ROOT)
             tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
             module_names: list[str] = []
@@ -801,6 +816,37 @@ class OnlineBooksPurePythonTests(unittest.TestCase):
                     self.fail(f"{relative} must not depend on UI layer: {name!r}")
             self.assertNotIn("PyQt", path.read_text(encoding="utf-8"))
         self.assertTrue(forbidden)
+
+    def test_ui_subpackages_stay_lazy_and_initializers_have_no_imports(self) -> None:
+        online_books_dir = PLUGIN_PACKAGE / "builtin" / "online_books"
+        online_books_ui = online_books_dir / "ui"
+
+        def imported_modules(path: Path) -> list[str]:
+            tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+            modules: list[str] = []
+            for node in ast.walk(tree):
+                if isinstance(node, ast.Import):
+                    modules.extend(alias.name for alias in node.names)
+                elif isinstance(node, ast.ImportFrom):
+                    modules.append(node.module or "")
+                    if node.module is None:
+                        modules.extend(alias.name for alias in node.names)
+            return modules
+
+        package_imports = imported_modules(online_books_dir / "__init__.py")
+        ui_imports = [
+            name for name in package_imports
+            if name == "ui" or name.endswith(".ui") or ".ui." in name
+        ]
+        self.assertEqual(ui_imports, [], "online_books top-level init must not eagerly import ui/")
+
+        ui_dir = online_books_ui
+        self.assertEqual(imported_modules(ui_dir / "__init__.py"), [])
+        for ui_name in ("online_books_dialog.py", "legado_sources_widget.py", "legado_login_dialog.py"):
+            self.assertTrue((ui_dir / ui_name).is_file())
+            self.assertFalse((online_books_dir / ui_name).exists())
+        for old_ui in ("online_books_dialog.py", "legado_sources_widget.py", "legado_login_dialog.py"):
+            self.assertFalse((REPO_ROOT / "minireader" / "ui" / old_ui).exists())
 
     def test_online_books_modules_import_with_qt_blocked(self) -> None:
         code = "\n".join(

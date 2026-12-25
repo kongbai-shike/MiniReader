@@ -25,14 +25,14 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 from minireader.qt import QApplication, QCheckBox, QLineEdit, Qt  # noqa: E402
 from minireader.ui import theme  # noqa: E402
-from minireader.ui.online_books_dialog import (  # noqa: E402
+from minireader.plugins.builtin.online_books.ui.online_books_dialog import (  # noqa: E402
     OnlineBooksDialog,
     _ORPHAN_THREADS,
 )
 
 ROOT = Path(__file__).resolve().parents[1]
 PLUGIN_PACKAGE = ROOT / "minireader" / "plugins" / "builtin" / "online_books"
-DIALOG_PATH = ROOT / "minireader" / "ui" / "online_books_dialog.py"
+DIALOG_PATH = PLUGIN_PACKAGE / "ui" / "online_books_dialog.py"
 PLUGIN_ID = "online_books"
 ENTRY = (PLUGIN_ID, "online_books_open")
 
@@ -194,7 +194,7 @@ class OnlineBooksDialogStaticTests(unittest.TestCase):
                 self.assertNotIn(module.split(".")[0], ("PySide6", "PyQt5"))
                 self.assertNotIn("minireader.qt", module)
                 self.assertFalse(module.startswith("minireader.ui"))
-        self.assertIn('import_module("minireader.ui.online_books_dialog")', plugin_source)
+        self.assertIn('import_module(\n                    "minireader.plugins.builtin.online_books.ui.online_books_dialog"\n                )', plugin_source)
 
 
 class OnlineBooksDialogTests(unittest.TestCase):

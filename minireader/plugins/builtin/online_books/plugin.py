@@ -709,7 +709,9 @@ class OnlineBooksPlugin(PluginBase):
             # Qt is imported only here, on demand, and only in the UI layer;
             # the plugin package itself stays importable without any binding.
             try:
-                ui_module = import_module("minireader.ui.online_books_dialog")
+                ui_module = import_module(
+                    "minireader.plugins.builtin.online_books.ui.online_books_dialog"
+                )
                 dialog_cls = getattr(ui_module, "OnlineBooksDialog")
                 dialog = self._dialog
                 reused = False

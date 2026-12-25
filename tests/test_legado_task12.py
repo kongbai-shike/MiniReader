@@ -476,15 +476,21 @@ class LegadoTask12UITests(unittest.TestCase):
             elif isinstance(node, ast.ImportFrom) and node.module:
                 self.assertNotIn(node.module.split(".")[0], {"PySide6", "PyQt5", "PyQt6"})
 
-        dialog_src = (ROOT / "minireader" / "ui" / "legado_login_dialog.py").read_text(
-            encoding="utf-8"
-        )
+        dialog_src = (
+            ROOT
+            / "minireader"
+            / "plugins"
+            / "builtin"
+            / "online_books"
+            / "ui"
+            / "legado_login_dialog.py"
+        ).read_text(encoding="utf-8")
         self.assertNotRegex(dialog_src, r"#[0-9a-fA-F]{6}\b")
         spec_src = (ROOT / "MiniReader.spec").read_text(encoding="utf-8")
-        self.assertIn("minireader.ui.legado_login_dialog", spec_src)
+        self.assertIn("minireader.plugins.builtin.online_books.ui.legado_login_dialog", spec_src)
 
     def test_login_dialog_fallback_manual_cookie_clear_and_form(self) -> None:
-        from minireader.ui.legado_login_dialog import LegadoLoginDialog
+        from minireader.plugins.builtin.online_books.ui.legado_login_dialog import LegadoLoginDialog
 
         class _FakePlugin:
             def __init__(self, tmp: Path) -> None:
@@ -557,7 +563,7 @@ class LegadoTask12UITests(unittest.TestCase):
         import threading
         import time
 
-        from minireader.ui.legado_login_dialog import LegadoLoginDialog
+        from minireader.plugins.builtin.online_books.ui.legado_login_dialog import LegadoLoginDialog
 
         started = threading.Event()
         release = threading.Event()
@@ -605,7 +611,7 @@ class LegadoTask12UITests(unittest.TestCase):
 
     def test_online_books_dialog_explore_tab(self) -> None:
         from minireader.plugins.builtin.online_books.models import OnlineBookMeta
-        from minireader.ui.online_books_dialog import OnlineBooksDialog
+        from minireader.plugins.builtin.online_books.ui.online_books_dialog import OnlineBooksDialog
 
         class _FakeExplorePlugin:
             def __init__(self) -> None:
@@ -770,7 +776,7 @@ class LegadoTask12UITests(unittest.TestCase):
 
     def test_online_books_dialog_explore_ignores_stale_async_results(self) -> None:
         from minireader.plugins.builtin.online_books.models import OnlineBookMeta
-        from minireader.ui.online_books_dialog import OnlineBooksDialog
+        from minireader.plugins.builtin.online_books.ui.online_books_dialog import OnlineBooksDialog
 
         class _FakeExplorePlugin:
             channel_manager = None

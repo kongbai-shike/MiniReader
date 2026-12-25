@@ -19,7 +19,7 @@ from minireader.plugins.builtin.online_books.legado_store import (
     LegadoSourceStore,
 )
 from minireader.qt import QApplication, Qt
-from minireader.ui.legado_sources_widget import (
+from minireader.plugins.builtin.online_books.ui.legado_sources_widget import (
     PAGE_SIZE,
     _LEGADO_ORPHAN_THREADS,
     LegadoSourcesWidget,
@@ -699,7 +699,7 @@ class LegadoBulkWidgetTests(_PluginCase):
         self.assertEqual(widget._page_ids()[-2:], [ids[1], ids[2]])
 
         with mock.patch(
-            "minireader.ui.legado_sources_widget.QInputDialog.getText",
+            "minireader.plugins.builtin.online_books.ui.legado_sources_widget.QInputDialog.getText",
             return_value=("新分组", True),
         ) as ask:
             widget.group_selected_btn.click()
@@ -712,7 +712,7 @@ class LegadoBulkWidgetTests(_PluginCase):
 
         export_path = Path(self._tmp.name) / "out" / "selected.json"
         with mock.patch(
-            "minireader.ui.legado_sources_widget.QFileDialog.getSaveFileName",
+            "minireader.plugins.builtin.online_books.ui.legado_sources_widget.QFileDialog.getSaveFileName",
             return_value=(str(export_path), "JSON"),
         ) as dialog:
             widget.export_selected_btn.click()
@@ -738,7 +738,7 @@ class LegadoBulkWidgetTests(_PluginCase):
 
         # The popup dialog cancel path writes nothing and reports cancellation.
         with mock.patch(
-            "minireader.ui.legado_sources_widget.QFileDialog.getSaveFileName",
+            "minireader.plugins.builtin.online_books.ui.legado_sources_widget.QFileDialog.getSaveFileName",
             return_value=("", ""),
         ):
             self.assertEqual(widget.export_selected(), "")
@@ -816,7 +816,7 @@ class LegadoBulkWidgetTests(_PluginCase):
         # Group cancel keeps original groups and selection.
         self._check_rows([0, 1])
         with mock.patch(
-            "minireader.ui.legado_sources_widget.QInputDialog.getText",
+            "minireader.plugins.builtin.online_books.ui.legado_sources_widget.QInputDialog.getText",
             return_value=("不应写入", False),
         ):
             widget.group_selected_btn.click()

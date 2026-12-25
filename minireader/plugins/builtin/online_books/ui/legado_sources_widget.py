@@ -39,7 +39,7 @@ from minireader.qt import (
     Signal,
 )
 from minireader.ui import theme
-from minireader.ui.legado_login_dialog import LegadoLoginDialog
+from minireader.plugins.builtin.online_books.ui.legado_login_dialog import LegadoLoginDialog
 
 logger = logging.getLogger(__name__)
 

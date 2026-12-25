@@ -9,7 +9,8 @@ subscriptions stay inside the official pages loaded by the user's own account
 in QtWebEngine.  The only network client is the browser engine itself.
 
 The plugin package stays free of Qt imports; the WebEngine-backed dialog lives
-in ``minireader.ui.web_reader_dialog`` and is imported only when the host entry
+in ``minireader.plugins.builtin.web_reader.ui.web_reader_dialog`` and is
+imported only when the host entry
 is activated.
 """
 
@@ -272,7 +273,9 @@ class WebReaderPlugin(PluginBase):
         # The host UI module is imported on demand only: the plugin package and
         # the regular reader startup never import Qt/WebEngine through it.
         try:
-            ui_module = import_module("minireader.ui.web_reader_dialog")
+            ui_module = import_module(
+                "minireader.plugins.builtin.web_reader.ui.web_reader_dialog"
+            )
         except Exception as exc:  # noqa: BLE001
             logger.exception("cannot import web reader dialog module")
             if ctx is not None:

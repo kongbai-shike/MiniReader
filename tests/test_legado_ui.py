@@ -28,21 +28,21 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 from minireader.qt import QApplication  # noqa: E402
 from minireader.ui import theme  # noqa: E402
-from minireader.ui.legado_sources_widget import (  # noqa: E402
+from minireader.plugins.builtin.online_books.ui.legado_sources_widget import (  # noqa: E402
     PAGE_SIZE,
     LegadoSourcesWidget,
     _LEGADO_ORPHAN_THREADS,
 )
-from minireader.ui.online_books_dialog import (  # noqa: E402
+from minireader.plugins.builtin.online_books.ui.online_books_dialog import (  # noqa: E402
     OnlineBooksDialog,
     _ORPHAN_THREADS,
 )
 
 ROOT = Path(__file__).resolve().parents[1]
-WIDGET_PATH = ROOT / "minireader" / "ui" / "legado_sources_widget.py"
-DIALOG_PATH = ROOT / "minireader" / "ui" / "online_books_dialog.py"
-SPEC_PATH = ROOT / "MiniReader.spec"
 PLUGIN_PACKAGE = ROOT / "minireader" / "plugins" / "builtin" / "online_books"
+WIDGET_PATH = PLUGIN_PACKAGE / "ui" / "legado_sources_widget.py"
+DIALOG_PATH = PLUGIN_PACKAGE / "ui" / "online_books_dialog.py"
+SPEC_PATH = ROOT / "MiniReader.spec"
 PLUGIN_ID = "online_books"
 
 _TINY_PNG = base64.b64decode(
@@ -264,7 +264,7 @@ class LegadoUIStaticTests(unittest.TestCase):
         self.assertNotIn(".exec()", widget_source)
 
         # Dialog integration: fifth tab, signal refresh, theme and shutdown relay.
-        self.assertIn("from minireader.ui.legado_sources_widget import LegadoSourcesWidget", dialog_source)
+        self.assertIn("from minireader.plugins.builtin.online_books.ui.legado_sources_widget import LegadoSourcesWidget", dialog_source)
         self.assertIn("self.legado_page = LegadoSourcesWidget(self.plugin)", dialog_source)
         self.assertIn('self.tabs.addTab(self.legado_page, "Legado 书源")', dialog_source)
         self.assertIn("self.legado_page.sourcesChanged.connect(self._on_legado_sources_changed)", dialog_source)
@@ -280,12 +280,20 @@ class LegadoUIStaticTests(unittest.TestCase):
             '"lxml"',
             '"lxml.html"',
             '"lxml.etree"',
-            '"minireader.ui.legado_sources_widget"',
+            '"minireader.plugins.builtin.online_books.ui.legado_sources_widget"',
         ):
             self.assertIn(package, spec)
 
     def test_pure_plugin_remains_qt_free(self) -> None:
+        ui_dir = PLUGIN_PACKAGE / "ui"
+        self.assertTrue((ui_dir / "legado_sources_widget.py").is_file())
+        checked = 0
         for path in sorted(PLUGIN_PACKAGE.rglob("*.py")):
+            # Qt is allowed only in the explicitly on-demand ui/ subtree.  Keep
+            # scanning every non-UI module recursively, including inits.
+            if ui_dir in path.parents:
+                continue
+            checked += 1
             source = path.read_text(encoding="utf-8")
             tree = ast.parse(source)
             for node in ast.walk(tree):
@@ -296,6 +304,7 @@ class LegadoUIStaticTests(unittest.TestCase):
                     module = node.module or ""
                     self.assertNotIn(module.split(".")[0], ("PySide6", "PyQt5"))
                     self.assertFalse(module == "minireader.qt" or module.startswith("minireader.ui"))
+        self.assertGreaterEqual(checked, 6)
 
 
 class LegadoUIWidgetTests(unittest.TestCase):

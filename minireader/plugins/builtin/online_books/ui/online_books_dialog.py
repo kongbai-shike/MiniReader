@@ -22,7 +22,7 @@ from typing import Any
 from minireader.core.formats import dialog_filters
 from minireader.plugins.builtin.online_books.models import OnlineBookMeta
 from minireader.ui import theme
-from minireader.ui.legado_sources_widget import LegadoSourcesWidget
+from minireader.plugins.builtin.online_books.ui.legado_sources_widget import LegadoSourcesWidget
 from minireader.qt import (
     QCheckBox,
     QComboBox,

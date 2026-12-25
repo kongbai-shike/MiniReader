@@ -164,7 +164,11 @@ class ChannelManifestTests(unittest.TestCase):
         forbidden = {"PySide6", "PyQt5", "PyQt6", "qtpy"}
         files = list(PKG.rglob("*.py"))
         self.assertTrue(files)
-        for path in files:
+        # The on-demand online_books/ui/ package is the only Qt-aware slice.
+        # Guard all remaining channels, models, stores and non-UI modules.
+        non_ui_files = [path for path in files if "ui" not in path.relative_to(PKG).parts]
+        self.assertTrue(non_ui_files)
+        for path in non_ui_files:
             tree = ast.parse(path.read_text(encoding="utf-8"))
             for node in ast.walk(tree):
                 if isinstance(node, ast.Import):

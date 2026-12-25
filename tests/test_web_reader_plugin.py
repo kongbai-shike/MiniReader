@@ -114,7 +114,14 @@ class WebReaderManifestAndPureLogicTests(unittest.TestCase):
             "minireader.ui",
         }
         offenders: list[str] = []
+        ui_dir = WEB_READER_DIR / "ui"
+        checked = 0
         for path in sorted(WEB_READER_DIR.rglob("*.py")):
+            # Only modules below the on-demand UI package may import Qt or
+            # host UI.  Keep checking every shell/storage/init module.
+            if ui_dir in path.parents:
+                continue
+            checked += 1
             tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
             for node in ast.walk(tree):
                 modules: list[str] = []
@@ -128,6 +135,30 @@ class WebReaderManifestAndPureLogicTests(unittest.TestCase):
                     if any(module == root or module.startswith(root + ".") for root in forbidden_roots):
                         offenders.append(f"{path.relative_to(WEB_READER_DIR)}:{node.lineno}: {module}")
         self.assertEqual(offenders, [], "web_reader package must not import Qt/UI modules")
+        self.assertGreaterEqual(checked, 3)
+        self.assertTrue((ui_dir / "web_reader_dialog.py").is_file())
+
+        def imported_modules(path: Path) -> list[str]:
+            tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+            modules: list[str] = []
+            for node in ast.walk(tree):
+                if isinstance(node, ast.Import):
+                    modules.extend(alias.name for alias in node.names)
+                elif isinstance(node, ast.ImportFrom):
+                    modules.append(node.module or "")
+                    if node.module is None:
+                        modules.extend(alias.name for alias in node.names)
+            return modules
+
+        package_imports = imported_modules(WEB_READER_DIR / "__init__.py")
+        ui_imports = [
+            name for name in package_imports
+            if name == "ui" or name.endswith(".ui") or ".ui." in name
+        ]
+        self.assertEqual(ui_imports, [], "web_reader top-level init must stay lazy about ui/")
+        ui_init = ui_dir / "__init__.py"
+        self.assertTrue(ui_init.is_file())
+        self.assertEqual(imported_modules(ui_init), [], "web_reader/ui/__init__.py must stay import-free")
         self.assertEqual(web_reader_plugin.PLUGIN_ID, PLUGIN_ID)
 
     def test_web_url_validation_and_normalisation(self) -> None:
@@ -442,7 +473,7 @@ class WebReaderOffscreenIntegrationTests(unittest.TestCase):
         )
         cls.http_thread.start()
         cls.base_url = f"http://127.0.0.1:{cls.httpd.server_address[1]}"
-        from minireader.ui import web_reader_dialog as ui_module
+        from minireader.plugins.builtin.web_reader.ui import web_reader_dialog as ui_module
         import minireader.ui.theme as theme_module
         import minireader.qt as host_qt
 
