@@ -380,9 +380,18 @@ def _content_argument(value: Any, current: Any) -> Any:
     return value
 
 
-def _rule_root(content: Any) -> Any:
+def _rule_root(content: Any, state: JSState | None = None) -> Any:
     from . import legado_rules as rules
 
+    # A script may start with ``result`` exposed as an org.jsoup Elements
+    # wrapper (when it references DOM methods such as ``result.sort``).  The
+    # JS bridge serializes that wrapper as its element handle; passing the
+    # handle onward to java.getElements/java.getString must resolve the stored
+    # element instead of parsing the opaque string as HTML.
+    if isinstance(content, str) and state is not None:
+        element = state.elements.get(content)
+        if element is not None:
+            return element
     if isinstance(content, str):
         return rules._parse_root(content)
     return content
@@ -430,7 +439,7 @@ def _rpc_get_string(
         return rules._clean_text(content)
     # Nested JS in java.getString rules shares the same source runtime.
     value = rules.extract_text(
-        _rule_root(content),
+        _rule_root(content, state),
         rule,
         base_url=base_url,
         js_state=state,
@@ -461,7 +470,7 @@ def _rpc_get_string_list(
         is_url = bool(third)
     if content is None:
         content = ""
-    root = _rule_root(content)
+    root = _rule_root(content, state)
     if not raw_rule.strip():
         text = rules._clean_text(str(content)) if isinstance(content, str) else ""
         values = [text] if text else []
@@ -494,7 +503,7 @@ def _rpc_get_elements(
         content = ""
     if not raw_rule.strip():
         return []
-    root = _rule_root(content)
+    root = _rule_root(content, state)
     values = rules.extract_elements(
         root,
         raw_rule,
@@ -698,6 +707,53 @@ def _jsoup_attr_filters_match(node: Any, filters: list[tuple[str, Any]]) -> bool
     return True
 
 
+def _describe_jsoup_element(element: Any) -> dict[str, Any]:
+    """Serialize read-only DOM data once so JS loops avoid per-item RPC replay."""
+    attrs: dict[str, str] = {}
+    raw_attrs = getattr(element, "attrs", None)
+    if isinstance(raw_attrs, Mapping):
+        for name, value in raw_attrs.items():
+            if isinstance(value, (list, tuple)):
+                text = " ".join(str(item) for item in value)
+            else:
+                text = "" if value is None else str(value)
+            attrs[str(name)] = text
+    raw_text = (
+        element.get_text(" ", strip=True)
+        if hasattr(element, "get_text")
+        else str(element).strip()
+    )
+    text = " ".join(str(raw_text).split())
+    own_raw = ""
+    if hasattr(element, "find_all"):
+        try:
+            from bs4 import NavigableString
+
+            own_raw = " ".join(
+                str(child).strip()
+                for child in getattr(element, "children", [])
+                if isinstance(child, NavigableString)
+            ).strip()
+        except Exception:  # noqa: BLE001
+            own_raw = ""
+    own_text = " ".join(own_raw.split())
+    html = (
+        element.decode_contents()
+        if hasattr(element, "decode_contents")
+        else str(element)
+    )
+    tag = str(getattr(element, "name", "") or "").lower()
+    data_text = element.get_text() if tag in ("script", "style") and hasattr(element, "get_text") else ""
+    return {
+        "attrs": attrs,
+        "text": text,
+        "ownText": own_text,
+        "html": html,
+        "outer": str(element),
+        "data": str(data_text),
+    }
+
+
 def _rpc_jsoup(kind: str, args: list[Any], state: JSState) -> Any:
     """A deliberately small org.jsoup bridge for real Legado rule scripts."""
     if kind == "jsoup.unescape":
@@ -734,12 +790,14 @@ def _rpc_jsoup(kind: str, args: list[Any], state: JSState) -> Any:
         source_items = args[0] if args and isinstance(args[0], (list, tuple)) else []
         handles: list[str] = []
         for item in source_items:
-            if not isinstance(item, str) or not item.strip():
-                continue
-            soup = BeautifulSoup(item, "html.parser")
+            text = "" if item is None else str(item)
+            soup = BeautifulSoup(text, "html.parser")
             root = soup.find() or soup
             handles.append(_store_element(state, root))
         return handles
+    if kind == "jsoup.describe_many":
+        described_handles = _element_handles(state, args[0] if args else [])
+        return [_describe_jsoup_element(element) for element in described_handles]
     if kind == "jsoup.selectFirst":
         return _rpc_jsoup("jsoup.select", args, state)[:1]
     handles = _element_handles(state, args[0] if args else [])
@@ -830,6 +888,13 @@ def _rpc_jsoup(kind: str, args: list[Any], state: JSState) -> Any:
         siblings: list[str] = []
         for element in handles:
             sibling = getattr(element, "find_next_sibling", lambda: None)()
+            if sibling is not None and getattr(sibling, "name", None):
+                siblings.append(_store_element(state, sibling))
+        return siblings
+    if kind == "jsoup.previousElementSibling":
+        siblings = []
+        for element in handles:
+            sibling = getattr(element, "find_previous_sibling", lambda: None)()
             if sibling is not None and getattr(sibling, "name", None):
                 siblings.append(_store_element(state, sibling))
         return siblings
@@ -2071,10 +2136,51 @@ _PRELUDE = r"""
   globalThis.getElements = java.getElements;
 
   var __jsoupSingles = {};
+  var __jsoupMeta = {};
+  function __jsoupDescribe(handles) {
+    var missing = [];
+    for (var i = 0; i < handles.length; i++) {
+      var key = String(handles[i]);
+      if (!Object.prototype.hasOwnProperty.call(__jsoupMeta, key)) { missing.push(key); }
+    }
+    if (!missing.length) { return; }
+    var described = __rpc("jsoup.describe_many", [missing]) || [];
+    for (var j = 0; j < missing.length; j++) {
+      __jsoupMeta[missing[j]] = described[j] || {
+        attrs: {}, text: "", ownText: "", html: "", outer: "", data: ""
+      };
+    }
+  }
+  function __jsoupMetaOf(handle) {
+    var key = String(handle);
+    if (!Object.prototype.hasOwnProperty.call(__jsoupMeta, key)) {
+      __jsoupDescribe([key]);
+    }
+    return __jsoupMeta[key] || {
+      attrs: {}, text: "", ownText: "", html: "", outer: "", data: ""
+    };
+  }
   function __jsoup(handles) {
     var list = handles || [];
     if (list.length === 1 && __jsoupSingles[String(list[0])]) {
       return __jsoupSingles[String(list[0])];
+    }
+    __jsoupDescribe(list);
+    function __firstMeta() { return list.length ? __jsoupMetaOf(list[0]) : null; }
+    function __attrOf(meta, name) {
+      if (!meta) { return ""; }
+      var key = String(name === undefined ? "" : name);
+      return Object.prototype.hasOwnProperty.call(meta.attrs || {}, key)
+        ? String(meta.attrs[key]) : "";
+    }
+    function __textsOf(kind) {
+      var pieces = [];
+      for (var i = 0; i < list.length; i++) {
+        var meta = __jsoupMetaOf(list[i]);
+        var value = kind === "ownText" ? meta.ownText : meta.text;
+        if (value) { pieces.push(String(value)); }
+      }
+      return pieces.join(" ");
     }
     var api = {
       length: list.length,
@@ -2095,26 +2201,81 @@ _PRELUDE = r"""
           list, "[" + String(name) + "=\"" + String(value).replace(/"/g, "\\\"") + "\"]"
         ]));
       },
+      not: function (css) {
+        var rejected = __rpc("jsoup.select", [list, String(css)]) || [];
+        return __jsoup(list.filter(function (handle) {
+          return rejected.indexOf(handle) < 0;
+        }));
+      },
       getAllElements: function () {
         return __jsoup(__rpc("jsoup.all", [list])).toArray();
       },
       attr: function (name) {
-        if (name === undefined) { name = ""; }
-        return __rpc("jsoup.attr", [list, String(name)]);
+        return __attrOf(__firstMeta(), name);
       },
-      text: function () { return __rpc("jsoup.text", [list]); },
-      ownText: function () { return __rpc("jsoup.ownText", [list]); },
-      html: function () { return __rpc("jsoup.html", [list]); },
-      outerHtml: function () { return __rpc("jsoup.outer", [list]); },
+      text: function () { return __textsOf("text"); },
+      ownText: function () { return __textsOf("ownText"); },
+      html: function () {
+        var meta = __firstMeta();
+        return meta ? String(meta.html || "") : "";
+      },
+      outerHtml: function () {
+        var meta = __firstMeta();
+        return meta ? String(meta.outer || "") : "";
+      },
       data: function (name) {
-        return __rpc("jsoup.data", name === undefined ? [list] : [list, String(name)]);
+        var meta = __firstMeta();
+        if (!meta) { return ""; }
+        if (name !== undefined && name !== null) {
+          return __attrOf(meta, "data-" + String(name));
+        }
+        return String(meta.data || "");
       },
-      remove: function () { __rpc("jsoup.remove", [list]); return null; },
+      remove: function () {
+        __rpc("jsoup.remove", [list]);
+        // The document changed; previously described element data is stale.
+        for (var key in __jsoupMeta) {
+          if (Object.prototype.hasOwnProperty.call(__jsoupMeta, key)) { delete __jsoupMeta[key]; }
+        }
+        return null;
+      },
       toString: function () { return __rpc("jsoup.outer", [list]); },
-      hasAttr: function (name) { return __rpc("jsoup.hasAttr", [list, String(name)]); },
-      hasClass: function (name) { return __rpc("jsoup.hasClass", [list, String(name)]); },
+      includes: function (search, fromIndex) {
+        return __rpc("jsoup.outer", [list]).indexOf(String(search), Number(fromIndex) || 0) >= 0;
+      },
+      indexOf: function (search, fromIndex) {
+        return __rpc("jsoup.outer", [list]).indexOf(String(search), Number(fromIndex) || 0);
+      },
+      startsWith: function (search) {
+        return __rpc("jsoup.outer", [list]).indexOf(String(search)) === 0;
+      },
+      endsWith: function (search) {
+        var text = __rpc("jsoup.outer", [list]);
+        var suffix = String(search);
+        return text.length >= suffix.length && text.slice(text.length - suffix.length) === suffix;
+      },
+      trim: function () { return __rpc("jsoup.outer", [list]).trim(); },
+      replace: function (search, replacement) {
+        return __rpc("jsoup.outer", [list]).replace(search, replacement);
+      },
+      slice: function (start, end) {
+        var text = __rpc("jsoup.outer", [list]);
+        return end === undefined ? text.slice(Number(start)) : text.slice(Number(start), Number(end));
+      },
+      substring: function (start, end) {
+        var text = __rpc("jsoup.outer", [list]);
+        return end === undefined ? text.substring(Number(start)) : text.substring(Number(start), Number(end));
+      },
+      hasAttr: function (name) {
+        var meta = __firstMeta();
+        return !!meta && Object.prototype.hasOwnProperty.call(meta.attrs || {}, String(name));
+      },
+      hasClass: function (name) {
+        var meta = __firstMeta();
+        return !!meta && __attrOf(meta, "class").split(/\s+/).indexOf(String(name)) >= 0;
+      },
       eachText: function () { return __rpc("jsoup.eachText", [list]); },
-      val: function () { return __rpc("jsoup.attr", [list, "value"]); },
+      val: function () { return __attrOf(__firstMeta(), "value"); },
       size: function () { return list.length; },
       isEmpty: function () { return list.length === 0; },
       get: function (i) {
@@ -2128,7 +2289,12 @@ _PRELUDE = r"""
         return matched.length ? matched.first() : null;
       },
       attributes: function () {
-        var pairs = __rpc("jsoup.attributes", [list]);
+        var meta = __firstMeta();
+        var attrs = meta && meta.attrs ? meta.attrs : {};
+        var pairs = [];
+        for (var key in attrs) {
+          if (Object.prototype.hasOwnProperty.call(attrs, key)) { pairs.push([key, String(attrs[key])]); }
+        }
         var out = [];
         for (var i = 0; i < pairs.length; i++) {
           var pair = pairs[i] || [];
@@ -2145,6 +2311,9 @@ _PRELUDE = r"""
       },
       nextElementSibling: function () {
         return __jsoup(__rpc("jsoup.nextElementSibling", [list]));
+      },
+      previousElementSibling: function () {
+        return __jsoup(__rpc("jsoup.previousElementSibling", [list]));
       },
       sort: function (comparator) {
         if (typeof comparator === "function") {
@@ -2209,7 +2378,25 @@ _PRELUDE = r"""
     Object.defineProperty(api, "__minireader_jsoup", {
       value: list.slice(), enumerable: false, configurable: true, writable: false
     });
+    // Element collections contain an enumerable getter per item and their
+    // items may point back at the same cached single-element wrapper.  A plain
+    // JSON.stringify() therefore reports a circular structure.  Jsoup Elements
+    // serialize as their markup; expose handles here and let Python materialize
+    // them as HTML after the script returns.
+    Object.defineProperty(api, "toJSON", {
+      value: function () { return list.length === 1 ? list[0] : list.slice(); },
+      enumerable: false, configurable: true, writable: false
+    });
     if (list.length === 1) { __jsoupSingles[String(list[0])] = api; }
+    // Legacy rules iterate a Jsoup Elements collection with ``for (i in $)``.
+    // Rhino only enumerates the indexed elements, while V8 exposes every own
+    // property of an object literal.  Keep the helper methods callable but
+    // non-enumerable so iteration only yields indices.
+    for (var __key in api) {
+      if (!/^(0|[1-9]\d*)$/.test(__key)) {
+        try { Object.defineProperty(api, __key, {enumerable: false}); } catch (e) {}
+      }
+    }
     return api;
   }
   var __Jsoup = {
@@ -2251,8 +2438,18 @@ _PRELUDE = r"""
       return __decodeEntities(text);
     }
   };
+  function __legacyElementClass() {}
   globalThis.org = {
-    jsoup: { Jsoup: __Jsoup, parser: { Parser: __Parser } }
+    jsoup: {
+      Jsoup: __Jsoup,
+      parser: { Parser: __Parser },
+      nodes: {
+        Document: __legacyElementClass,
+        Element: __legacyElementClass,
+        Elements: __legacyElementClass,
+        Node: __legacyElementClass
+      }
+    }
   };
   globalThis.Packages = { org: globalThis.org };
   function __javaBytes(list) { return Array.isArray(list) ? list : []; }
@@ -2356,6 +2553,14 @@ _PRELUDE = r"""
   };
   __JavaBase64.__javaClassName = "Base64";
   var __JavaArrays = {
+    asList: function () {
+      var items = Array.prototype.slice.call(arguments);
+      // Rhino resolves Arrays.asList(array) and varargs Arrays.asList(a, b)
+      // to the same method.  A single real array is unpacked; a single
+      // primitive remains a one-element list.
+      if (items.length === 1 && Array.isArray(items[0])) { items = items[0]; }
+      return __javaList(items);
+    },
     copyOfRange: function (arr, from, to) {
       var a = Array.isArray(arr) ? arr : [];
       var start = Math.max(0, Number(from) || 0);
@@ -2739,19 +2944,33 @@ _PRELUDE = r"""
       // Legado exposes ``java.getElements(rule)`` as a list of Jsoup
       // Element wrappers.  Iterating it with Array.from/forEach must yield
       // elements with .attr()/.text(), not raw HTML strings.
+      var __pendingPositions = [];
+      var __pendingRaws = [];
       for (var __elIdx = 0; __elIdx < arr.length; __elIdx++) {
         var __rawEl = arr[__elIdx];
         if (__rawEl && typeof __rawEl === "object" && typeof __rawEl.attr === "function") {
           continue;
         }
-        var __wrappedEl = __jsoup(__rpc("jsoup.parse", [String(__rawEl)]));
-        try {
-          Object.defineProperty(__wrappedEl, "toJSON", {
-            value: (function (raw) { return function () { return raw; }; })(String(__rawEl)),
-            configurable: true
-          });
-        } catch (e) { /* wrapper stays an ordinary Jsoup element */ }
-        arr[__elIdx] = __wrappedEl;
+        __pendingPositions.push(__elIdx);
+        __pendingRaws.push(String(__rawEl));
+      }
+      if (__pendingRaws.length) {
+        // Parse and describe the whole list in one replayable call; wrapping
+        // each element separately would make large TOC rules quadratic.
+        var __parsedHandles = __rpc("jsoup.parse_many", [__pendingRaws]) || [];
+        __jsoupDescribe(__parsedHandles);
+        for (var __pIdx = 0; __pIdx < __pendingRaws.length; __pIdx++) {
+          var __handle = __parsedHandles[__pIdx];
+          if (__handle === undefined || __handle === null) { continue; }
+          var __wrappedEl = __jsoup([__handle]);
+          try {
+            Object.defineProperty(__wrappedEl, "toJSON", {
+              value: (function (raw) { return function () { return raw; }; })(__pendingRaws[__pIdx]),
+              configurable: true
+            });
+          } catch (e) { /* wrapper stays an ordinary Jsoup element */ }
+          arr[__pendingPositions[__pIdx]] = __wrappedEl;
+        }
       }
     }
     function define(name, fn) {
@@ -3206,10 +3425,32 @@ _RESULT_DOM_USE = re.compile(
     r"parent|children|sort|attributes)\b"
 )
 
+# Rules frequently pass the element to a helper or iterate it with forEach /
+# a loop variable (``result.forEach(e => e.attr("href"))`` or
+# ``$ = result; for (i in $) $[i].select(...)``).  In those forms there is no
+# literal ``result.<method>`` call to match above, but the HTML result still
+# has to be exposed as a Jsoup element collection.
+_ANY_DOM_METHOD_USE = re.compile(
+    r"\.\s*(?:select|selectFirst|getElements\w*|getAllElements|outerHtml|ownText|eachText|"
+    r"hasAttr|hasClass|nextElementSibling|previousElementSibling|attributes|"
+    r"attr|val|text|html|data)\s*\("
+)
+
 
 def _js_result_needs_dom(result: Any, script: str) -> bool:
     """Expose an HTML rule result as a Jsoup element when its JS uses DOM APIs."""
-    if _RESULT_DOM_USE.search(str(script)) is None:
+    script_text = str(script)
+    # A script that explicitly parses ``result`` with Jsoup is asking for the
+    # original HTML string (or raw collection entries), not a pre-wrapped
+    # Jsoup element.  Auto-wrapping here also changes BeautifulSoup's
+    # serialization order (attributes get sorted on re-parse), which breaks
+    # positional attribute APIs such as ``attributes()[0]``.
+    if re.search(r"Jsoup\s*\.\s*parse\s*\(\s*result\b", script_text):
+        return False
+    if (
+        _RESULT_DOM_USE.search(script_text) is None
+        and _ANY_DOM_METHOD_USE.search(script_text) is None
+    ):
         return False
     if isinstance(result, str):
         return "<" in result and ">" in result
@@ -3223,6 +3464,54 @@ def _js_result_needs_dom(result: Any, script: str) -> bool:
             for item in result
         )
     return False
+
+
+def _materialize_js_handles(value: Any, state: JSState) -> Any:
+    """Turn element handles returned by Jsoup wrappers back into HTML."""
+    if isinstance(value, str):
+        element = state.elements.get(value)
+        return _element_html(element) if element is not None else value
+    if isinstance(value, list):
+        return [_materialize_js_handles(item, state) for item in value]
+    if isinstance(value, dict):
+        return {key: _materialize_js_handles(item, state) for key, item in value.items()}
+    return value
+
+
+def _inline_js_library(source: Mapping[str, Any]) -> str:
+    """Return executable source for the legacy inline ``jsLib`` field.
+
+    Legado also stores declarative library manifests there (for example
+    ``{"crypto": "https://cdn.../crypto-js.min.js"}``) or a ``<script src>``
+    tag.  Those are descriptions of external assets, not JavaScript.  Feeding
+    them to V8 turns every rule call into a syntax error before the rule even
+    runs, so only real inline code is prepended.
+    """
+    for key in ("jsLib", "js"):
+        value = source.get(key)
+        if not isinstance(value, str) or not value.strip():
+            continue
+        text = value.strip()
+        if text.startswith("{"):
+            try:
+                manifest = json.loads(text)
+            except (ValueError, TypeError):
+                manifest = None
+            if isinstance(manifest, Mapping):
+                continue
+        if text.startswith("<"):
+            bodies = re.findall(
+                r"<script(?![^>]*\bsrc\s*=)[^>]*>(.*?)</script\s*>",
+                text,
+                flags=re.IGNORECASE | re.DOTALL,
+            )
+            if not bodies:
+                continue
+            return "\n".join(bodies)
+        if text.lower().startswith(("http://", "https://")) and "\n" not in text:
+            continue
+        return value
+    return ""
 
 
 def eval_js(
@@ -3320,9 +3609,10 @@ def eval_js(
     # scope, so rule scripts may call its functions directly.  Each sandbox
     # evaluation starts a fresh isolate here; prepend the library to the
     # evaluated program so declarations are visible to the rule script.
-    library_text = ""
     if isinstance(source, Mapping):
-        library_text = str(source.get("jsLib") or source.get("js") or "")
+        library_text = _inline_js_library(source)
+    else:
+        library_text = ""
     combined_script = (
         f"{library_text}\n;\n{script_text}" if library_text.strip() else script_text
     )
@@ -3496,7 +3786,7 @@ def eval_js(
                 chapter_state = envelope.get("chapter")
                 if isinstance(chapter_state, Mapping) and isinstance(js_state.chapter, dict):
                     js_state.chapter.update(_jsonable(chapter_state))
-                return envelope.get("value")
+                return _materialize_js_handles(envelope.get("value"), js_state)
             finally:
                 try:
                     if engine is not None:

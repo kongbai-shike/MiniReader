@@ -21,9 +21,14 @@ from minireader.plugins.builtin.online_books.legado_js import (
     js_engine_available,
 )
 from minireader.plugins.builtin.online_books.legado_rules import (
+    _parse_root,
     _split_template_options,
+    _split_suffix,
     build_request,
+    extract_elements,
+    extract_list,
     extract_text,
+    extract_texts,
 )
 
 
@@ -97,6 +102,67 @@ class RequestOptionBoundaryTests(unittest.TestCase):
         url, options = _split_template_options("https://example.test/a,(x),{method:'GET'}")
         self.assertEqual(url, "https://example.test/a,(x)")
         self.assertEqual(options, {"method": "GET"})
+
+
+class LegacyRuleCompatibilityTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.node = _parse_root(
+            '<html><body><ul>'
+            '<li class="book odd"><a href="/1">one</a></li>'
+            '<li class="book even"><a href="/2">two</a></li>'
+            '<li class="book last"><a href="/3">three</a></li>'
+            '</ul><div class="box"><dl><dd>DD</dd></dl></div>'
+            '<table><tr><td class="info_text">作者：张三</td></tr></table>'
+            '</body></html>'
+        )
+
+    def test_nested_braces_inside_inline_js_template(self) -> None:
+        template = (
+            '{{(function(){var info={a:1};var key="data-mid=";'
+            'return "V"+info.a+key+({b:2}).b;})()}}'
+        )
+        self.assertEqual(extract_text({"k": "x"}, template), "V1data-mid=2")
+
+    def test_leading_plus_order_marker_for_css_and_default_rules(self) -> None:
+        self.assertEqual(extract_text(self.node, "+@css:ul li:eq(1)@text"), "two")
+        self.assertEqual(extract_text(self.node, "+div.box>dl@dd@text"), "DD")
+
+    def test_default_index_before_descendant_and_child_combinators(self) -> None:
+        self.assertEqual(extract_text(self.node, "div.box.0>dl@text"), "DD")
+        self.assertEqual(extract_text(self.node, "div.box.0 dl@dd@text"), "DD")
+        self.assertEqual(extract_text(self.node, ".book.1@text"), "two")
+
+    def test_legacy_exclusion_suffix_and_bracket_indexes(self) -> None:
+        self.assertEqual(extract_texts(self.node, "tag.li.!0@text"), ["two", "three"])
+        self.assertEqual(extract_texts(self.node, "tag.li[0,2]@text"), ["one", "three"])
+        self.assertEqual(extract_text(self.node, "tag.li.!0:1@text"), "three")
+        core, exclusions, _index, _filters = _split_suffix("tag.li.!0:1:2")
+        self.assertEqual(core, "tag.li")
+        self.assertEqual(exclusions, ["0:1:2"])
+
+    def test_eq_pseudo_filter_and_unquoted_attribute_values(self) -> None:
+        self.assertEqual(extract_text(self.node, "ul li:eq(1)@text"), "two")
+        self.assertEqual(len(extract_elements(self.node, "li:eq(2)")), 1)
+        self.assertEqual(
+            extract_text(self.node, "[class=book odd]@text"), "one"
+        )
+
+    def test_contains_and_regex_selector_filters(self) -> None:
+        self.assertEqual(
+            extract_text(self.node, "td.info_text:contains(作者)@text"),
+            "作者：张三",
+        )
+        self.assertEqual(
+            extract_text(self.node, 'td.info_text:regex("作者：(.*?)")@text'),
+            "作者：张三",
+        )
+        self.assertEqual(
+            extract_text(self.node, "td.info_text:matches('张.')@text"),
+            "作者：张三",
+        )
+        self.assertEqual(
+            extract_text(self.node, 'td.info_text:regex("不存在")@text'), ""
+        )
 
 
 @unittest.skipUnless(js_engine_available(), "py_mini_racer is not installed")
@@ -425,6 +491,64 @@ class JSCompatibilityBridgeTests(unittest.TestCase):
         self.assertEqual(client.calls[0][1]["method"], "POST")
         self.assertEqual(client.calls[0][1]["body"], "a=1")
         self.assertFalse(client.calls[0][1]["follow_redirects"])
+
+
+class DomCollectionAndCleanupRegressionTests(unittest.TestCase):
+    def test_js_dom_collection_for_each_and_for_in_index(self) -> None:
+        if not js_engine_available():
+            self.skipTest("py_mini_racer is not installed")
+        node = _parse_root(
+            '<div class="box"><p class="s1">'
+            '<a href="/c/1">One</a><a href="/c/2">Two</a>'
+            "</p></div>"
+        )
+        rule_for_each = (
+            'p.s1@tag.a@js:var out=[];'
+            'result.forEach(function(e){out.push(e.attr("href"))});out'
+        )
+        rule_for_in = (
+            "p.s1@tag.a@js:var $=result;var out=[];"
+            "for(var i in $){out.push($[i].attr('href'))}out"
+        )
+        self.assertEqual(extract_elements(node, rule_for_each), ["/c/1", "/c/2"])
+        self.assertEqual(extract_list(node, rule_for_in), ["/c/1", "/c/2"])
+
+    def test_legacy_hash_regex_on_js_result(self) -> None:
+        if not js_engine_available():
+            self.skipTest("py_mini_racer is not installed")
+        node = _parse_root(
+            '<p class="s1"><a href="https://www.haitangshuwu.vip/book/123456/">书</a></p>'
+        )
+        rule = (
+            r"p.s1@tag.a@href#https://www\.haitangshuwu\.vip/book/(\d+)(\d{3})/#"
+            r"/image/$1/$1$2/$1$2s.jpg#@js:\"http://img.haitangshuwu.vip\"+result"
+        )
+        self.assertEqual(
+            extract_text(node, rule),
+            "/image/123/123456/123456s.jpg",
+        )
+
+    def test_bare_number_rule_and_css_id_prefix_survive_cleanup_split(self) -> None:
+        self.assertEqual(extract_text(_parse_root("<p>x</p>"), "0"), "0")
+        node = _parse_root('<div id="main"><div id="alistbox"><p>正文</p></div></div>')
+        self.assertEqual(extract_text(node, "#main #alistbox p@text"), "正文")
+
+    def test_xpath_trailing_legado_value_modifier_and_cleanup(self) -> None:
+        node = _parse_root("<h3>简介</h3><div><pre>内容……多余</pre></div>")
+        rule = "//h3[contains(text(),'简介')]/following-sibling::div[1]/pre@text##……"
+        self.assertEqual(extract_texts(node, rule), ["内容多余"])
+        self.assertEqual(extract_text(node, rule), "内容多余")
+
+    def test_jsoup_result_supports_string_methods_alongside_selection(self) -> None:
+        if not js_engine_available():
+            self.skipTest("py_mini_racer is not installed")
+        html = '<div id="x"><style>.a{display:none}</style><p>正文</p></div>'
+        script = (
+            "var a=org.jsoup.Jsoup.parse(result);"
+            'a.includes("正文") + "|" + a.select("p").first().text() + "|" + '
+            'a.select("style").first().data()'
+        )
+        self.assertEqual(eval_js(script, result=html), "true|正文|.a{display:none}")
 
 
 if __name__ == "__main__":

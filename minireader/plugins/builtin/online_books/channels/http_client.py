@@ -708,8 +708,19 @@ class HttpClient:
                 name = str(best.encoding)
                 coherence = float(getattr(best, "percent_coherence", 0.0) or 0.0)
                 chaos = float(getattr(best, "percent_chaos", 1.0) or 0.0)
-                if coherence >= 60.0 and chaos <= 20.0 and name.lower().replace("_", "-") in (
-                    "gb18030", "gbk", "gb2312", "big5", "utf-8", "utf-16",
+                normalized_name = name.lower().replace("_", "-")
+                # ``percent_coherence`` measures language-aware coherence.
+                # charset-normalizer reports 0% for CJK text (including
+                # Big5/GBK pages with no detected language), so requiring a
+                # high coherence value here would reject perfectly valid
+                # legacy Chinese pages.  Low chaos (the share of bytes that
+                # look like noise) is the meaningful confidence check for
+                # those encodings.
+                cjk_encoding = normalized_name in (
+                    "gb18030", "gbk", "gb2312", "big5", "big5hkscs", "cp950",
+                )
+                if chaos <= 20.0 and (coherence >= 60.0 or cjk_encoding) and normalized_name in (
+                    "gb18030", "gbk", "gb2312", "big5", "big5hkscs", "cp950", "utf-8", "utf-16",
                 ):
                     return str(best).lstrip("\ufeff")
         except Exception:

@@ -80,9 +80,68 @@ def eval_js(script: str, **kwargs: Any) -> Any:
     return _legado_js.eval_js(script, **kwargs)
 
 
+def _iter_inline_templates(text: str):
+    """Yield ``(start, end, inner)`` for balanced ``{{ ... }}`` templates.
+
+    Legado scripts frequently contain object literals or function bodies
+    inside a template (``{{(function(){ return {a: 1}; })()}}``).  A plain
+    non-greedy regular expression stops at the first inner ``}`` and leaves
+    fragments of JavaScript to be parsed as a CSS selector.  Track nested
+    braces (and quoted strings) instead.
+    """
+    source = str(text or "")
+    cursor = 0
+    while True:
+        start = source.find("{{", cursor)
+        if start < 0:
+            return
+        inner_depth = 0
+        quote = ""
+        escaped = False
+        index = start + 2
+        while index < len(source):
+            ch = source[index]
+            if quote:
+                if escaped:
+                    escaped = False
+                elif ch == "\\":
+                    escaped = True
+                elif ch == quote:
+                    quote = ""
+                index += 1
+                continue
+            if ch in ("'", '"', "`"):
+                quote = ch
+            elif ch == "{":
+                inner_depth += 1
+            elif ch == "}":
+                if inner_depth:
+                    inner_depth -= 1
+                elif index + 1 < len(source) and source[index + 1] == "}":
+                    yield start, index + 2, source[start + 2 : index]
+                    cursor = index + 2
+                    break
+            index += 1
+        else:
+            return
+
+
+def _replace_inline_templates(text: str, replacer: Any) -> str:
+    """Substitute balanced inline templates, preserving unmatched text."""
+    source = str(text or "")
+    pieces: list[str] = []
+    cursor = 0
+    for start, end, inner in _iter_inline_templates(source):
+        pieces.append(source[cursor:start])
+        pieces.append(replacer(inner))
+        cursor = end
+    pieces.append(source[cursor:])
+    return "".join(pieces)
+
+
 def _inline_template_has_js(text: str) -> bool:
-    for match in _INLINE_TEMPLATE_RE.finditer(str(text or "")):
-        expression = match.group(1).strip()
+    for _start, _end, inner in _iter_inline_templates(text):
+        expression = inner.strip()
         if expression in _SIMPLE_TEMPLATE_NAMES:
             continue
         if expression.startswith(("@@", "$")):
@@ -95,8 +154,8 @@ def _inline_template_has_js(text: str) -> bool:
 
 
 def _inline_template_has_rule(text: str) -> bool:
-    for match in _INLINE_TEMPLATE_RE.finditer(str(text or "")):
-        expression = match.group(1).strip()
+    for _start, _end, inner in _iter_inline_templates(text):
+        expression = inner.strip()
         if expression.startswith(("@@", "$")):
             return True
         if expression.startswith("@") and not expression.lower().startswith("@js"):
@@ -108,7 +167,7 @@ def _inline_template_rule_only(text: str) -> bool:
     """True when *text* consists of ``{{@@rule}}`` templates (+ optional cleanup)."""
     if not _inline_template_has_rule(text):
         return False
-    rest = _INLINE_TEMPLATE_RE.sub("", str(text or "")).strip()
+    rest = _replace_inline_templates(text, lambda _inner: "").strip()
     return not rest or rest.startswith("##")
 
 
@@ -119,8 +178,9 @@ def _inline_template_attached_to_rule(text: str) -> bool:
     go through the rule evaluator instead of being rendered as literal URL /
     text templates with an empty ``result``.
     """
-    for match in _INLINE_TEMPLATE_RE.finditer(str(text or "")):
-        if str(text or "")[: match.start()].rstrip().endswith("@"):
+    source = str(text or "")
+    for start, _end, _inner in _iter_inline_templates(source):
+        if source[:start].rstrip().endswith("@"):
             return True
     return False
 
@@ -132,13 +192,17 @@ def _inline_js_chain_parts(core: str) -> tuple[str, str] | None:
     not a value chain and returns ``None`` so the selector-expansion path can
     handle it.
     """
-    match = _INLINE_JS_CHAIN_RE.match(core.strip())
-    if match is None:
+    source = core.strip()
+    templates = list(_iter_inline_templates(source))
+    if len(templates) != 1:
         return None
-    prefix = match.group(1).strip()
+    start, end, inner = templates[0]
+    if end != len(source) or start == 0:
+        return None
+    prefix = source[:start].strip()
     if prefix.endswith("@"):
         prefix = prefix[:-1].rstrip()
-    return prefix, match.group(2).strip()
+    return prefix, inner.strip()
 
 
 def _text_has_js(value: str) -> bool:
@@ -305,7 +369,7 @@ def _rule_variables(state: Any) -> dict[str, list[str]]:
 
 def _first_explicit_js(text: str) -> int:
     """Index of the first JS marker outside ``{{...}}`` placeholders."""
-    spans = [(m.start(), m.end()) for m in _INLINE_TEMPLATE_RE.finditer(text)]
+    spans = [(start, end) for start, end, _inner in _iter_inline_templates(text)]
     best = len(text)
     for match in _JS_RE.finditer(text):
         if any(start <= match.start() < end for start, end in spans):
@@ -317,8 +381,8 @@ def _first_explicit_js(text: str) -> int:
 
 def _inside_inline_template(text: str, position: int) -> bool:
     return any(
-        match.start() < position < match.end()
-        for match in _INLINE_TEMPLATE_RE.finditer(text)
+        start < position < end
+        for start, end, _inner in _iter_inline_templates(text)
     )
 
 
@@ -615,6 +679,19 @@ def _fallback_precedes_js(rule: str) -> bool:
     return rule.find("||", 0, marker.start()) != -1
 
 
+def _strip_rule_plus(rule: str) -> str:
+    """Strip Legado's optional leading ``+`` list-order marker.
+
+    Sources commonly spell rules as ``+@css:.item`` or ``+@js:...``.  A
+    leading plus requests normal source order (also our default), so it must
+    not become part of a selector or script handed to evaluators.
+    """
+    text = str(rule or "").strip()
+    while text.startswith("+"):
+        text = text[1:].lstrip()
+    return text
+
+
 def source_uses_js(source: Mapping[str, Any]) -> bool:
     """Return True if any executable rule field of *source* uses JavaScript."""
     if not isinstance(source, Mapping):
@@ -829,11 +906,11 @@ def _evaluate_js_template(
         return call(directive.group(1))
     updated = _JS_TAG_RE.sub(lambda match: call(match.group(1)), text)
     if _inline_template_has_js(updated):
-        updated = _INLINE_TEMPLATE_RE.sub(
-            lambda match: call(match.group(1))
-            if match.group(1).strip() not in _SIMPLE_TEMPLATE_NAMES
-            else match.group(0),
+        updated = _replace_inline_templates(
             updated,
+            lambda inner: (
+                inner if inner.strip() in _SIMPLE_TEMPLATE_NAMES else call(inner)
+            ),
         )
     return updated
 
@@ -860,17 +937,17 @@ def _render_template(
         raise ChannelError(f"书源字符集无效：{exc}", "invalid_source") from exc
     page_text = str(int(page))
 
-    def replace(match: re.Match[str]) -> str:
-        name = match.group(1).strip()
+    def replace(name: str) -> str:
+        name = name.strip()
         if name == "key":
             return encoded_key
         if name == "page":
             return page_text
         if name == "page-1":
             return str(max(0, int(page) - 1))
-        return match.group(0)
+        return "{{" + name + "}}"
 
-    rendered = re.sub(r"\{\{\s*([^{}]+?)\s*\}\}", replace, text or "")
+    rendered = _replace_inline_templates(text or "", replace)
     if "@put" in rendered.lower():
         rendered = _process_put_directives(
             rendered,
@@ -887,14 +964,14 @@ def _render_template(
     if _inline_template_has_rule(rendered):
         state = _js_state_for(source, js_state)
 
-        def replace_rule(match: re.Match[str]) -> str:
-            expression = match.group(1).strip()
+        def replace_rule(inner: str) -> str:
+            expression = inner.strip()
             if expression.startswith("@@"):
                 expression = expression[2:].strip()
             elif expression.startswith("@") and not expression.lower().startswith("@js"):
                 expression = expression[1:].strip()
             elif not expression.startswith("$"):
-                return match.group(0)
+                return "{{" + inner + "}}"
             if node is None:
                 return ""
             return extract_text(
@@ -908,7 +985,7 @@ def _render_template(
                 page=int(page),
             )
 
-        rendered = _INLINE_TEMPLATE_RE.sub(replace_rule, rendered)
+        rendered = _replace_inline_templates(rendered, replace_rule)
     if _JS_RE.search(rendered) or _inline_template_has_js(rendered):
         return _evaluate_js_template(
             rendered,
@@ -1043,11 +1120,33 @@ def _split_cleanup(rule: str) -> tuple[str, str, str, bool]:
     # ``##`` may belong to a rule embedded inside a template placeholder, e.g.
     # ``{{@@.tab@text##prefix##}}``. Only treat delimiters outside templates
     # as the beginning of the rule's own cleanup regex.
-    masked = re.sub(
-        r"\{\{.*?\}\}", lambda m: "\x00" * len(m.group(0)), text, flags=re.DOTALL
-    )
+    masked_chars = list(text)
+    for start, end, _inner in _iter_inline_templates(text):
+        for position in range(start, end):
+            masked_chars[position] = "\x00"
+    masked = "".join(masked_chars)
     idx = masked.find("##")
     if idx < 0:
+        # Older Legado sources used ``rule#regex#replacement#@js:...``
+        # (single-hash delimiters) instead of today's ``##regex##replacement##``
+        # form.  Keep CSS id selectors (``#main #alistbox``) intact by requiring
+        # a third delimiter before a JS stage or end of rule and rejecting
+        # CSS bracket/suffix contexts.
+        legacy = re.match(
+            r"^(?P<prefix>.+?)#(?P<pattern>[^#\n]+)#(?P<replacement>[^#\n]*)#"
+            r"(?P<suffix>@js\s*:.*|<js>.*|)$",
+            text,
+            re.IGNORECASE | re.DOTALL,
+        )
+        if legacy is not None and not legacy.group("prefix").endswith(
+            ("=", "^", "$", "*", "~", "[", ",")
+        ):
+            return (
+                legacy.group("prefix"),
+                legacy.group("pattern"),
+                legacy.group("replacement"),
+                False,
+            )
         return text, "", "", False
     core = text[:idx]
     cleanup = text[idx + 2 :]
@@ -1348,6 +1447,16 @@ def _split_suffix(
             indices = (int(bracket_index.group(1)),)
             core = core[: bracket_index.start()]
             continue
+        bracket_multi = re.search(r"\[\s*(-?\d+(?:\s*,\s*-?\d+)+)\s*\]$", core)
+        if bracket_multi and indices is None:
+            indices = tuple(int(part.strip()) for part in bracket_multi.group(1).split(","))
+            core = core[: bracket_multi.start()]
+            continue
+        bracket_exclusion = re.search(r"\[\s*!([-\d:]+)\s*\]$", core)
+        if bracket_exclusion:
+            exclusions.insert(0, bracket_exclusion.group(1))
+            core = core[: bracket_exclusion.start()]
+            continue
         match = re.search(r"!([-\d:]+)$", core)
         if not match:
             break
@@ -1366,6 +1475,8 @@ def _split_suffix(
     if single:
         core = single.group(1)
         indices = (int(single.group(2)),)
+    if core.endswith(".") and not core.endswith(".."):
+        core = core[:-1]
     return core, exclusions, indices, filters
 
 
@@ -1433,13 +1544,40 @@ _CSS_UNQUOTED_ATTR = re.compile(
 
 
 def _quote_css_attr_values(selector: str) -> str:
-    """Accept Jsoup-style unquoted attribute values before handing to SoupSieve."""
+    """Accept Jsoup-style unquoted attribute values before handing to SoupSieve.
 
+    Jsoup permits values containing spaces without quotes (for example
+    ``[class=s6 wid6]``), which SoupSieve cannot parse.  Quote every unquoted
+    comparison value inside an attribute bracket.
+    """
     def replace(match: re.Match[str]) -> str:
-        value = match.group(3).replace("\\", "\\\\").replace('"', '\\"')
-        return f'[{match.group(1)}{match.group(2)}"{value}"]'
+        body = match.group(1)
+        parsed = re.match(
+            r"^\s*([A-Za-z_:][\w:.-]*)\s*([~|^$*!]?=)\s*(.*?)\s*$", body, re.DOTALL
+        )
+        if not parsed:
+            return match.group(0)
+        name, operator, value = parsed.groups()
+        if not value or value[0] in ('"', "'"):
+            return match.group(0)
+        value = value.replace("\\", "\\\\").replace('"', '\\"')
+        return f'[{name}{operator}"{value}"]'
 
-    return _CSS_UNQUOTED_ATTR.sub(replace, selector)
+    return re.sub(r"\[([^\[\]]+)\]", replace, selector)
+
+
+def _quote_pseudo_arguments(css: str) -> str:
+    """Quote unquoted Jsoup pseudo arguments such as ``:contains(作者:)``."""
+    def replace(match: re.Match[str]) -> str:
+        pseudo, argument = match.group(1), match.group(2).strip()
+        if not argument or argument[0] in ('"', "'"):
+            return match.group(0)
+        escaped = argument.replace("\\", "\\\\").replace('"', '\\"')
+        return f':{pseudo}("{escaped}")'
+
+    return re.sub(
+        r":(containsOwn|contains)\s*\(([^()]*)\)", replace, css, flags=re.IGNORECASE
+    )
 
 
 def _translate_css(core: str) -> tuple[str, list[tuple[str, re.Pattern[str]]]]:
@@ -1471,9 +1609,45 @@ def _translate_css(core: str) -> tuple[str, list[tuple[str, re.Pattern[str]]]]:
         ),
         translated,
     )
+    def replace_text_regex(match: re.Match[str]) -> str:
+        raw = match.group(2)
+        try:
+            pattern = re.compile(raw)
+        except re.error as exc:
+            raise ChannelError(f"书源选择器正则无效：{raw!r} ({exc})", "invalid_rule") from exc
+        regex_filters.append(("\x00text", pattern))
+        return ""
+
+    translated = re.sub(
+        r":(?:regex|matches)\s*\(\s*(['\"])(.*?)\1\s*\)",
+        replace_text_regex,
+        translated,
+        flags=re.IGNORECASE | re.DOTALL,
+    )
     # SoupSieve requires CSS attribute values to be quoted, while Jsoup and
     # many Legado sources accept ``[property=og:novel:book_name]`` verbatim.
     translated = _quote_css_attr_values(translated)
+    translated = _quote_pseudo_arguments(translated).replace(
+        ":containsOwn(", ":-soup-contains-own("
+    ).replace(":contains(", ":-soup-contains(")
+    # Jsoup's index pseudo-classes operate on the current match list.  In the
+    # common selector position (``li:eq(1)>a``, ``tr:not(:eq(0))``) sources
+    # mean the Nth element in document order, which nth-child expresses in
+    # standard CSS without the unsupported :eq syntax.
+    def replace_index_pseudo(match: re.Match[str]) -> str:
+        kind, raw_number = match.group(1).lower(), match.group(2)
+        number = int(raw_number)
+        if kind == "eq":
+            return f":nth-child({number + 1})" if number >= 0 else f":nth-last-child({-number})"
+        if kind == "lt" and number > 0:
+            return f":nth-child(-n+{number})"
+        if kind == "gt" and number >= 0:
+            return f":nth-child(n+{number + 2})"
+        return match.group(0)
+
+    translated = re.sub(
+        r":(eq|lt|gt)\(\s*(-?\d+)\s*\)", replace_index_pseudo, translated, flags=re.IGNORECASE
+    )
     return translated, regex_filters
 
 
@@ -1518,6 +1692,8 @@ def _select_nodes(current: list[Any], core: str) -> list[Any]:
                 collected.append(root)
         return collected
     css = core
+    if css.startswith((">", "+", "~")):
+        css = ":scope " + css
     regex_filters: list[tuple[str, re.Pattern[str]]] = []
     if core.startswith("class."):
         classes = [part for part in re.split(r"[.\s]+", core[6:]) if part]
@@ -1584,11 +1760,44 @@ def _select_nodes(current: list[Any], core: str) -> list[Any]:
     for attribute, pattern in regex_filters:
         result = [
             node for node in result
-            if hasattr(node, "get")
-            and node.get(attribute) is not None
-            and pattern.search(str(node.get(attribute))) is not None
+            if (
+                pattern.search(_tag_text(node)) is not None
+                if attribute == "\x00text"
+                else hasattr(node, "get")
+                and node.get(attribute) is not None
+                and pattern.search(str(node.get(attribute))) is not None
+            )
         ]
     return result
+
+
+_LEGACY_MID_INDEX = re.compile(r"\.([+-]?\d+(?::[+-]?\d+)?)(?=\s|[>+~])")
+
+
+def _select_default_rule(current: list[Any], selector: str) -> list[Any]:
+    """Evaluate Legado default-rule shorthand with an index before a combinator.
+
+    ``.book_last.0 dl`` means "take the first ``.book_last``, then its ``dl``
+    descendants"; ``dd.book_other.3>a`` takes the fourth matching ``dd`` and
+    its direct ``a`` children.  Standard CSS has no syntax for an index on a
+    selection prefix, so apply each indexed prefix then continue from there.
+    """
+    nodes = list(current)
+    remaining = selector.strip()
+    while remaining:
+        match = _LEGACY_MID_INDEX.search(remaining)
+        if match is None:
+            return _select_nodes(nodes, remaining)
+        head = remaining[: match.start()].strip()
+        if head:
+            nodes = _select_nodes(nodes, head)
+        raw_index = match.group(1)
+        indices = tuple(int(part) for part in raw_index.split(":"))
+        nodes = _apply_slice(nodes, [], indices, None)
+        remaining = remaining[match.end() :].strip()
+        if remaining.startswith((">", "+", "~")):
+            remaining = ":scope " + remaining
+    return nodes
 
 
 def _jsonpath_values(root: Any, expr: str) -> list[Any]:
@@ -1940,6 +2149,26 @@ def _xpath_values(root: Any, expr: str) -> list[Any]:
     return values
 
 
+def _xpath_rule_values(root: Any, expr: str) -> list[Any]:
+    """Evaluate an XPath rule, accepting a trailing Legado value modifier.
+
+    Legado permits ``//div[@class='intro']@text`` (and ``@html`` etc.) as a
+    shorthand for selecting nodes and applying a value modifier.  Standard
+    XPath attributes always use ``/@href``, so an ``@`` not preceded by a
+    slash at the end of the expression is the Legado modifier rather than a
+    node-selection step.
+    """
+    expression = str(expr or "").strip()
+    modifier_match = re.match(
+        r"^(.*?)(?<!/)@(textNodes|ownText|text|html|all)$", expression, re.S
+    )
+    if modifier_match is None:
+        return _xpath_values(root, expression)
+    nodes = _xpath_values(root, modifier_match.group(1).strip())
+    modifier = modifier_match.group(2)
+    return [_node_value(node, modifier) for node in nodes]
+
+
 def _eval_rule_values(
     root: Any,
     rule: str,
@@ -1975,7 +2204,7 @@ def _eval_rule_values(
         core = core.split(":", 1)[1].strip()
         lower_core = core.lower()
     if lower_core.startswith(("@xpath:", "xpath:")):
-        return _xpath_values(root, core.split(":", 1)[1].strip())
+        return _xpath_rule_values(root, core.split(":", 1)[1].strip())
     if "%%" in core:
         groups = [
             _eval_rule_values(
@@ -1998,7 +2227,7 @@ def _eval_rule_values(
                     merged.append(group[index])
         return merged
     if core.startswith("//") or core.startswith("(//"):
-        return _xpath_values(root, core)
+        return _xpath_rule_values(root, core)
     if core.startswith("$"):
         return _jsonpath_values(root, core)
 
@@ -2015,7 +2244,7 @@ def _eval_rule_values(
             break
         # An attribute extraction can be final in any segment; a plain token such as
         # 'href' should not be re-interpreted as a CSS tag.
-        core_seg, exclusions, index, _filters = _split_suffix(segment)
+        core_seg, exclusions, index, filters = _split_suffix(segment)
         if core_seg in _ATTRS:
             current = _apply_slice(
                 [_node_value(node, core_seg) for node in current], exclusions, index
@@ -2058,8 +2287,8 @@ def _eval_rule_values(
                 if attr_values or core_seg.startswith(("data-", "aria-")):
                     current = _apply_slice(attr_values, exclusions, index)
                     continue
-            selected = _select_nodes(current, core_seg if core_seg else "")
-        current = _apply_slice(selected, exclusions, index)
+            selected = _select_default_rule(current, core_seg if core_seg else "")
+        current = _apply_slice(selected, exclusions, index, filters)
     return current
 
 
@@ -2147,8 +2376,8 @@ def _expand_inline_rule(
     state = _js_state_for(source, js_state)
     initial = _js_initial_result(node, mode)
 
-    def replace(match: re.Match[str]) -> str:
-        expression = match.group(1).strip()
+    def replace(inner: str) -> str:
+        expression = inner.strip()
         if expression == "key":
             return str(key or "")
         if expression == "page":
@@ -2180,7 +2409,7 @@ def _expand_inline_rule(
         )
         return _js_value_text(value)
 
-    return _INLINE_TEMPLATE_RE.sub(replace, rule)
+    return _replace_inline_templates(rule, replace)
 
 
 def _expand_rule_placeholders_in_js(
@@ -2199,10 +2428,10 @@ def _expand_rule_placeholders_in_js(
     Explicit rule placeholders are resolved before JavaScript runs; other
     ``{{ expr }}`` segments remain JavaScript and are evaluated by the engine.
     """
-    def replace(match: re.Match[str]) -> str:
-        expression = match.group(1).strip()
+    def replace(inner: str) -> str:
+        expression = inner.strip()
         if not (expression.startswith("@@") or expression.startswith("$")):
-            return match.group(0)
+            return "{{" + inner + "}}"
         actual = expression[2:].strip() if expression.startswith("@@") else expression
         return extract_text(
             node,
@@ -2215,7 +2444,7 @@ def _expand_rule_placeholders_in_js(
             page=page,
         )
 
-    return _INLINE_TEMPLATE_RE.sub(replace, text)
+    return _replace_inline_templates(text, replace)
 
 
 def _finish_js_result(
@@ -2326,6 +2555,40 @@ def _extract_js_chain(
     at_match = re.search(r"@js\s*:", core, re.IGNORECASE)
     tag_match = _JS_TAG_RE.search(core)
     if at_match is None and tag_match is None:
+        whole = core.strip()
+        whole_templates = list(_iter_inline_templates(whole))
+        if (
+            len(whole_templates) == 1
+            and whole_templates[0][0] == 0
+            and whole_templates[0][1] == len(whole)
+            and _inline_template_has_js(whole)
+        ):
+            initial = _js_initial_result(node, mode)
+            js_value = _js_call(
+                whole_templates[0][2].strip(),
+                result=initial,
+                base_url=base_url,
+                source=source,
+                js_state=state,
+                http_client=http_client,
+                key=key,
+                page=page,
+                src=_raw_source_for_node(node),
+            )
+            return _finish_js_result(
+                js_value,
+                mode=mode,
+                suffix="",
+                pattern=pattern,
+                replacement=replacement,
+                first_only=first_only,
+                base_url=base_url,
+                source=source,
+                js_state=state,
+                http_client=http_client,
+                key=key,
+                page=page,
+            )
         inline_parts = _inline_js_chain_parts(core)
         if inline_parts is None:
             return None
@@ -2487,6 +2750,9 @@ def extract_elements(
     """Evaluate a field rule on a node and return raw values / Tags."""
     if not isinstance(rule, str) or not rule.strip():
         return []
+    rule = _strip_rule_plus(rule)
+    if not rule:
+        return []
     if "@put" in rule.lower():
         rule = _process_put_directives(
             rule,
@@ -2623,7 +2889,7 @@ def extract_list(
     """
     if not isinstance(rule, str) or not rule.strip():
         return []
-    text = rule.strip()
+    text = _strip_rule_plus(rule)
     reverse = text.startswith("-")
     if reverse:
         text = text[1:].strip()
@@ -2681,6 +2947,9 @@ def extract_text(
     """Evaluate a field rule and return a cleaned text value."""
     if not isinstance(rule, str) or not rule.strip():
         return ""
+    rule = _strip_rule_plus(rule)
+    if not rule:
+        return ""
     if "@put" in rule.lower():
         rule = _process_put_directives(
             rule,
@@ -2694,6 +2963,10 @@ def extract_text(
         )
         if not rule.strip():
             return ""
+    # Legacy sources use bare numeric literals as fixed field values (for
+    # example ``"kind": "0"``), not as invalid CSS selectors.
+    if re.fullmatch(r"[+-]?\d+(?:\.\d+)?", rule.strip()):
+        return rule.strip()
     if _inline_template_rule_only(rule):
         expanded = _expand_inline_rule(
             rule,
@@ -2855,6 +3128,9 @@ def extract_texts(
 ) -> list[str]:
     """Extract every non-empty text value matching *rule*."""
     if not isinstance(rule, str) or not rule.strip():
+        return []
+    rule = _strip_rule_plus(rule)
+    if not rule:
         return []
     if "@put" in rule.lower():
         rule = _process_put_directives(
@@ -3056,8 +3332,7 @@ def _resolve_field(
         or "@put" in lower
         or _inline_template_has_rule(rule)
         or (
-            _INLINE_TEMPLATE_RE.search(rule) is not None
-            and _inline_template_has_js(rule)
+            _inline_template_has_js(rule)
             and not _inline_template_attached_to_rule(rule)
         )
     )
@@ -3435,8 +3710,9 @@ def legado_toc(
     list_rule_raw = _field_rule(rule_toc, "chapterList")
     if not list_rule_raw:
         raise ChannelError("书源缺少 chapterList 规则", "invalid_source")
-    reverse = list_rule_raw.strip().startswith("-")
-    list_rule = list_rule_raw.strip()[1:].strip() if reverse else list_rule_raw.strip()
+    list_rule = _strip_rule_plus(list_rule_raw)
+    reverse = list_rule.startswith("-")
+    list_rule = list_rule[1:].strip() if reverse else list_rule
     name_rule = _field_rule(rule_toc, "chapterName", "name")
     url_rule = _field_rule(rule_toc, "chapterUrl", "url")
     vip_rule = _field_rule(rule_toc, "isVip", "isVolume")
@@ -3477,7 +3753,17 @@ def legado_toc(
         )
         if reverse:
             items = list(reversed(items))
-        for item in items:
+        for raw_item in items:
+            item = raw_item
+            # JS chapterList rules return Jsoup Elements as markup strings
+            # (direct legacy Element collections are materialized by the JS
+            # bridge).  Field rules such as ``@text``/``@href`` still need a
+            # Tag node to read attributes from.
+            if isinstance(item, str) and "<" in item and ">" in item:
+                soup = _parse_html(item)
+                parsed_item = soup.find()
+                if parsed_item is not None:
+                    item = parsed_item
             if not isinstance(item, (Mapping, Tag)):
                 continue
             item_context = dict(

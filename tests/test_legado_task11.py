@@ -24,7 +24,9 @@ from minireader.plugins.builtin.online_books.channels.http_client import (
     HttpClient,
     _decode_content_encoding,
 )
+from minireader.plugins.builtin.online_books.channels.base import ChannelError
 from minireader.plugins.builtin.online_books.channels.legado import LegadoChannelAdapter
+from minireader.plugins.builtin.online_books import legado_js as legado_js_module
 from minireader.plugins.builtin.online_books.legado_js import (
     JSState,
     eval_js,
@@ -32,6 +34,7 @@ from minireader.plugins.builtin.online_books.legado_js import (
 )
 from minireader.plugins.builtin.online_books.legado_rules import (
     _apply_cleanup,
+    apply_replace_regex,
     extract_text,
     extract_texts,
 )
@@ -50,6 +53,7 @@ class LegadoSelectorAndPathTests(unittest.TestCase):
             "class.a@text": ["1", "2"],
             "#lead@text": ["1"],
             "@XPATH://p[@class='a']/text()": ["1", "2"],
+            "@xpath://p[@class='a']/text()": ["1", "2"],
         }
         for rule, expected in cases.items():
             with self.subTest(rule=rule):
@@ -85,11 +89,26 @@ class LegadoSelectorAndPathTests(unittest.TestCase):
             "html.parser",
         )
         self.assertEqual(extract_texts(soup, "p.a@text%%span@text"), ["1", "x", "2"])
+        data = {"items": [{"name": "a"}, {"name": "b"}]}
+        self.assertEqual(extract_texts(data, "@json:$.items[*].name"), ["a", "b"])
 
     def test_regex_cleanup_flags_first_only_and_invalid_pattern(self) -> None:
         self.assertEqual(_apply_cleanup("XxXx", "(?i)x", "Z", False), "ZZZZ")
         self.assertEqual(_apply_cleanup("hello hello", "hello", "X", True), "X hello")
         self.assertEqual(_apply_cleanup("abc", "[bad", "x", False), "abc")
+        self.assertEqual(
+            _apply_cleanup("xHello123", "^x(?i)hello\\d+$", "ok", False), "ok"
+        )
+        corrected = "keep ad1 tail ad2"
+        self.assertEqual(
+            apply_replace_regex(corrected, "##ad\\d###"), "keep  tail ad2"
+        )
+        self.assertEqual(
+            apply_replace_regex(corrected, "##ad\\d##X"), "keep X tail X"
+        )
+        self.assertEqual(
+            apply_replace_regex(corrected, "##ad\\d##X###"), "keep X tail ad2"
+        )
 
 
 class LegadoHttpTask11Tests(unittest.TestCase):
@@ -134,6 +153,26 @@ class LegadoHttpTask11Tests(unittest.TestCase):
         self.assertEqual(
             encoding._decode_text(data, "text/html; charset=gbk"), "中文编码测试"
         )
+        traditional = "這是一個繁體中文的小說閱讀網頁內容"
+        raw_big5 = traditional.encode("big5")
+        # No declaration and a misleading declaration must both fall through
+        # to charset_normalizer and recover Big5 rather than mojibake.
+        self.assertEqual(encoding._decode_text(raw_big5, "text/html"), traditional)
+        self.assertEqual(
+            encoding._decode_text(
+                b'<meta charset="utf-8">' + raw_big5, "text/html"
+            ),
+            '<meta charset="utf-8">' + traditional,
+        )
+
+    def test_decompression_limit_and_unknown_encoding(self) -> None:
+        bomb = gzip.compress(b"a" * 4096)
+        with self.assertRaises(ChannelError) as caught:
+            _decode_content_encoding(bomb, "gzip", 64, "test")
+        self.assertEqual(caught.exception.code, "response_too_large")
+        with self.assertRaises(ChannelError) as caught:
+            _decode_content_encoding(b"data", "made-up", None, "test")
+        self.assertEqual(caught.exception.code, "invalid_response")
 
     def test_concurrent_rate_units_and_clamped_wait(self) -> None:
         adapter = LegadoChannelAdapter.__new__(LegadoChannelAdapter)
@@ -161,6 +200,22 @@ class LegadoHttpTask11Tests(unittest.TestCase):
 
 @unittest.skipUnless(js_engine_available(), "optional py_mini_racer runtime not installed")
 class LegadoJsTask11Tests(unittest.TestCase):
+    def test_declarative_js_lib_metadata_is_not_executed_as_javascript(self) -> None:
+        for metadata in (
+            '{"crypto": "https://cdn.example/crypto-js.min.js"}',
+            "https://cdn.example/code.js",
+            '<script src="https://cdn.example/lib.js"></script>',
+        ):
+            with self.subTest(metadata=metadata):
+                self.assertEqual(eval_js("1 + 2", source={"jsLib": metadata}), 3)
+        self.assertEqual(
+            eval_js(
+                "square(5)",
+                source={"jsLib": "<script>function square(n) { return n * n; }</script>"},
+            ),
+            25,
+        )
+
     def test_chinese_conversion_and_java_string_factory(self) -> None:
         code = (
             "java.t2s('繁體小說測試') + '|' + java.s2t('简体小说测试') + '|' + "
@@ -168,6 +223,48 @@ class LegadoJsTask11Tests(unittest.TestCase):
             "String(Java.type('java.lang.String').valueOf('xyz'))"
         )
         self.assertEqual(eval_js(code), "繁体小说测试|簡體小說測試|3|xyz")
+
+    def test_java_arrays_and_jsoup_result_handles(self) -> None:
+        self.assertEqual(
+            eval_js(
+                "var a = Java.type('java.util.Arrays').asList(1, 2, 3); "
+                "a.size() + '|' + a.get(2)"
+            ),
+            "3|3",
+        )
+        self.assertEqual(
+            eval_js(
+                "Java.type('java.util.Arrays').asList(['x', 'y']).join(',')"
+            ),
+            "x,y",
+        )
+        html = (
+            '<div><p id="a">A</p><p id="b" class="keep">B</p>'
+            '<p id="c" class="keep skip" data-x="1">C</p></div>'
+        )
+        self.assertEqual(
+            eval_js(
+                "result.select('p.keep').not('.skip').toArray().map("
+                "function(e) { return e.attr('id'); })",
+                result=html,
+            ),
+            ["b"],
+        )
+        self.assertEqual(
+            eval_js(
+                "result.select('p.keep').not('.skip').toJSON()", result=html
+            ),
+            '<p id="b" class="keep">B</p>',
+        )
+        self.assertEqual(
+            eval_js(
+                "result.select('#b').previousElementSibling().attr('id') + '|' + "
+                "result.select('#b').nextElementSibling().attr('data-x') + '|' + "
+                "result.select('p.keep').get(1).text()",
+                result=html,
+            ),
+            "a|1|C",
+        )
 
     def test_source_fields_and_variables_survive_stages(self) -> None:
         state = JSState(
@@ -230,6 +327,35 @@ class LegadoJsTask11Tests(unittest.TestCase):
         self.assertNotIn("gone", state.cache)
         eval_js("cache.delete('k')", state=state)
         self.assertNotIn("k", state.cache)
+
+    @unittest.skipUnless(js_engine_available(), "需要可选的 V8 运行时")
+    def test_large_jsoup_element_loop_batches_replay_calls(self) -> None:
+        # Regression: 推书网's TOC script walks thousands of java.getElements
+        # entries.  Per-element RPC replay was quadratic and could hang.
+        html = (
+            "<div>"
+            + "".join(
+                f'<a class="item" href="/c/{i}">Title {i}</a>'
+                for i in range(500)
+            )
+            + "</div>"
+        )
+        state = JSState(source_key="https://s.test", source_info={})
+        script = (
+            "var es = java.getElements('div a.item'); var out = [];"
+            "for (var i = es.size() - 1; i >= 0; i--) {"
+            " var e = es.get(i); var h = e.attr('href');"
+            " if (!h || !e.hasClass('item')) { continue; }"
+            " out.push(e.text() + ':' + h); }"
+            "result = es.size() + '|' + out.join(',');"
+        )
+        with mock.patch.object(
+            legado_js_module, "_rpc_jsoup", wraps=legado_js_module._rpc_jsoup
+        ) as rpc:
+            value = eval_js(script, result=html, state=state)
+        self.assertTrue(value.startswith("500|Title 499:/c/499,Title 498:/c/498,"))
+        self.assertTrue(value.endswith(",Title 0:/c/0"))
+        self.assertLessEqual(rpc.call_count, 4)
 
     def test_optional_dependency_packaging_is_declared(self) -> None:
         spec_path = Path(__file__).resolve().parents[1] / "MiniReader.spec"
