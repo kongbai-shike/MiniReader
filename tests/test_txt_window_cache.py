@@ -6,6 +6,7 @@ just asserting that a chapter happens to contain a few expected words.
 """
 from __future__ import annotations
 
+import ast
 import dataclasses
 import os
 from pathlib import Path
@@ -183,6 +184,30 @@ class TestSlidingWindow(unittest.TestCase):
         self.assertIn("40 章", description)
         self.assertIn("UTF-8", description)
         self.assertEqual(before, book.window_cached_indices)
+
+    def test_cli_smoke_reports_precomputed_total_chars_not_book_text(self) -> None:
+        source = (
+            Path(M.__file__).resolve().parent.parent / "__main__.py"
+        ).read_text(encoding="utf-8")
+        tree = ast.parse(source)
+        smoke_strings = [
+            node for node in ast.walk(tree)
+            if isinstance(node, ast.JoinedStr)
+            and any(
+                isinstance(value, ast.Constant)
+                and isinstance(value.value, str)
+                and "[smoke] 已打开" in value.value
+                for value in node.values
+            )
+        ]
+        self.assertTrue(smoke_strings)
+        attrs = [
+            node.attr for node in ast.walk(smoke_strings[0])
+            if isinstance(node, ast.Attribute) and isinstance(node.value, ast.Name)
+            and node.value.id == "book"
+        ]
+        self.assertIn("total_chars", attrs)
+        self.assertNotIn("text", attrs)
 
     def test_supported_encodings_with_automatic_detection_match_eager(self) -> None:
         text = _novel(40)
