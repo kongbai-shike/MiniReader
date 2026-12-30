@@ -17,6 +17,7 @@ Pure Python, no Qt imports.  The host is responsible for marshalling
 from __future__ import annotations
 
 import logging
+import threading
 import weakref
 from importlib import import_module
 from pathlib import Path
@@ -59,9 +60,11 @@ class OnlineBooksPlugin(PluginBase):
         self.store: OnlineShelfStore | None = None
         self.cache: ChapterCacheStore | None = None
         self.scheduler: ChapterLoadScheduler | None = None
-        self.channel_manager: ChannelManager | None = None
-        # Alias convenient for UI and callers that think of "online channels".
-        self.channels: ChannelManager | None = None
+        # Constructed lazily: loading/enabling the plugin must not import the
+        # Legado parsing stack or read the saved source collection.
+        self._channel_manager: ChannelManager | None = None
+        self._manager_lock = threading.RLock()
+        self._unloaded = False
         self._active = False
         self._entry_registered = False
         self._books: weakref.WeakSet = weakref.WeakSet()
@@ -74,9 +77,45 @@ class OnlineBooksPlugin(PluginBase):
         #: of opening a second one.
         self._dialog: Any | None = None
 
+    # -- lazy channel subsystem ---------------------------------------------
+    @property
+    def channel_manager(self) -> ChannelManager | None:
+        """Return the channel manager, creating it on first real use."""
+        manager = self._channel_manager
+        if manager is not None or self._unloaded or self._data_dir is None:
+            return manager
+        return self._ensure_channel_manager()
+
+    @channel_manager.setter
+    def channel_manager(self, manager: ChannelManager | None) -> None:
+        self._channel_manager = manager
+
+    @property
+    def channels(self) -> ChannelManager | None:
+        """Compatibility alias for :attr:`channel_manager`."""
+        return self.channel_manager
+
+    @channels.setter
+    def channels(self, manager: ChannelManager | None) -> None:
+        self._channel_manager = manager
+
+    @property
+    def legado_store(self) -> Any:
+        """Compatibility alias for the Legado source store."""
+        store = self._require_channel_manager().legado_store
+        # Reading this attribute is itself a source-store access.  Eagerly
+        # materialise the saved collection here so callers that inspect the
+        # returned store (or tests that replace it) see the loaded state they
+        # had before startup became lazy; no read occurs during plugin enable.
+        ensure_loaded = getattr(store, "_ensure_loaded", None)
+        if callable(ensure_loaded):
+            ensure_loaded()
+        return store
+
     # -- lifecycle ----------------------------------------------------------
     def on_load(self, ctx: PluginContext) -> None:
         super().on_load(ctx)
+        self._unloaded = False
         data_dir = Path(ctx.get_data_dir())
         self._data_dir = data_dir
         self.data_dir = data_dir
@@ -88,7 +127,6 @@ class OnlineBooksPlugin(PluginBase):
         self.scheduler = ChapterLoadScheduler(
             max_workers=2, thread_name_prefix="minireader-online-books"
         )
-        self._ensure_channel_manager()
         ctx.register_entry(ENTRY_ID, ENTRY_LABEL, ENTRY_TOOLTIP, self._open_entry)
         ctx.on_theme_changed(self._on_theme_changed)
         self._entry_registered = True
@@ -100,7 +138,6 @@ class OnlineBooksPlugin(PluginBase):
             self.scheduler = ChapterLoadScheduler(
                 max_workers=2, thread_name_prefix="minireader-online-books"
             )
-        self._ensure_channel_manager()
         self._active = True
 
     def on_disable(self) -> None:
@@ -110,9 +147,10 @@ class OnlineBooksPlugin(PluginBase):
     def on_unload(self) -> None:
         self._shutdown_resources()
         self._close_dialog()
-        manager = self.channel_manager
-        self.channel_manager = None
-        self.channels = None
+        with self._manager_lock:
+            manager = self._channel_manager
+            self._channel_manager = None
+            self._unloaded = True
         if manager is not None:
             try:
                 manager.close()
@@ -150,36 +188,38 @@ class OnlineBooksPlugin(PluginBase):
         plugin data directory and the chapter cache is the plugin's own
         ``cache/`` store, so nothing touches the host settings/state files.
         """
-        if self.channel_manager is not None:
-            return self.channel_manager
-        data_dir = self._data_dir
-        if data_dir is None or self.cache_store is None or self.shelf_store is None:
-            return None
-        try:
-            manager = ChannelManager(
-                data_dir,
-                cache=self.cache_store,
-                shelf_store=self.shelf_store,
-                load_builtins=True,
-            )
-            # User channel modules are strictly isolated: failures leave an
-            # error record and never prevent the plugin from loading.
+        with self._manager_lock:
+            if self._channel_manager is not None:
+                return self._channel_manager
+            if self._unloaded:
+                return None
+            data_dir = self._data_dir
+            if data_dir is None or self.cache_store is None or self.shelf_store is None:
+                return None
             try:
-                manager.load_user_channels()
-            except Exception:  # noqa: BLE001
-                logger.exception("cannot scan user channels")
-            self.channel_manager = manager
-            self.channels = manager
-            return manager
-        except Exception:  # noqa: BLE001 - optional subsystem must not kill plugin
-            logger.exception("cannot initialise online channels manager")
-            ctx = self.context
-            if ctx is not None:
+                manager = ChannelManager(
+                    data_dir,
+                    cache=self.cache_store,
+                    shelf_store=self.shelf_store,
+                    load_builtins=True,
+                )
+                # User channel modules are strictly isolated: failures leave an
+                # error record and never prevent the plugin from loading.
                 try:
-                    ctx.show_message("在线电子书", "在线书源初始化失败，请查看日志。", "error")
+                    manager.load_user_channels()
                 except Exception:  # noqa: BLE001
-                    pass
-            return None
+                    logger.exception("cannot scan user channels")
+                self._channel_manager = manager
+                return manager
+            except Exception:  # noqa: BLE001 - optional subsystem must not kill plugin
+                logger.exception("cannot initialise online channels manager")
+                ctx = self.context
+                if ctx is not None:
+                    try:
+                        ctx.show_message("在线电子书", "在线书源初始化失败，请查看日志。", "error")
+                    except Exception:  # noqa: BLE001
+                        pass
+                return None
 
     def _require_channel_manager(self) -> ChannelManager:
         manager = self.channel_manager
@@ -672,7 +712,7 @@ class OnlineBooksPlugin(PluginBase):
                 "books": len(self._books) + len(self._fallback_books),
                 "shelf_count": shelf_count,
                 "pending_loads": getattr(scheduler, "pending", 0) if scheduler else 0,
-                "channels": len(self.channel_manager) if self.channel_manager is not None else 0,
+                "channels": len(self._channel_manager) if self._channel_manager is not None else 0,
             }
         )
         return status

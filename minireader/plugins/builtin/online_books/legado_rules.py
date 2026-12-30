@@ -21,6 +21,7 @@ import copy
 import ast
 import json
 import re
+import threading
 import urllib.parse
 from dataclasses import dataclass, field
 from typing import Any, Mapping
@@ -29,33 +30,72 @@ from .channels.base import ChannelError
 from .models import OnlineBookMeta, OnlineChapter
 from . import legado_js as _legado_js
 
-try:  # BeautifulSoup is available in the bundled environment; keep a clear error otherwise.
-    from bs4 import BeautifulSoup, NavigableString, Tag
-    from bs4.formatter import HTMLFormatter as _HTMLFormatter
-except Exception:  # pragma: no cover - graceful alternative
-    BeautifulSoup = None  # type: ignore[assignment]
-    NavigableString = ()  # type: ignore[assignment]
-    Tag = ()  # type: ignore[assignment]
-    _HTMLFormatter = object  # type: ignore[assignment]
+# HTML dependencies are optional and expensive to import (especially lxml via
+# BeautifulSoup).  Keep the module import lightweight and resolve them only
+# when a rule actually needs to parse or inspect HTML.
+BeautifulSoup: Any = None
+NavigableString: Any = ()
+Tag: Any = ()
+_LEGADO_HTML_FORMATTER: Any = None
+_soupsieve: Any = None
+_HTML_DEPS_LOCK = threading.RLock()
+_HTML_DEPS_LOADED = False
 
 
-class _LegadoHtmlFormatter(_HTMLFormatter):  # type: ignore[misc, valid-type]
-    """Serialize attributes in source order like Jsoup instead of sorting."""
+def _ensure_html_dependencies() -> None:
+    """Import optional HTML/selector dependencies on first actual use."""
+    global BeautifulSoup, NavigableString, Tag
+    global _LEGADO_HTML_FORMATTER, _soupsieve, _HTML_DEPS_LOADED
+    if _HTML_DEPS_LOADED:
+        return
+    with _HTML_DEPS_LOCK:
+        if _HTML_DEPS_LOADED:
+            return
+        soup_cls: Any = None
+        text_cls: Any = ()
+        tag_cls: Any = ()
+        formatter: Any = None
+        selector_module: Any = None
+        try:
+            from bs4 import BeautifulSoup as _BeautifulSoup
+            from bs4 import NavigableString as _NavigableString
+            from bs4 import Tag as _Tag
+            from bs4.formatter import HTMLFormatter as _HTMLFormatter
 
-    def attributes(self, tag: Any) -> Any:
-        if tag.attrs is None:
-            return []
-        return [
-            (key, None if self.empty_attributes_are_booleans and value == "" else value)
-            for key, value in tag.attrs.items()
-        ]
+            class _LegadoHtmlFormatter(_HTMLFormatter):  # type: ignore[misc]
+                """Serialize attributes in source order like Jsoup instead of sorting."""
 
+                def attributes(self, tag: Any) -> Any:
+                    if tag.attrs is None:
+                        return []
+                    return [
+                        (
+                            key,
+                            None
+                            if self.empty_attributes_are_booleans and value == ""
+                            else value,
+                        )
+                        for key, value in tag.attrs.items()
+                    ]
 
-_LEGADO_HTML_FORMATTER = _LegadoHtmlFormatter() if BeautifulSoup is not None else None
-try:
-    import soupsieve as _soupsieve
-except Exception:  # pragma: no cover - optional dependency
-    _soupsieve = None  # type: ignore[assignment]
+            soup_cls = _BeautifulSoup
+            text_cls = _NavigableString
+            tag_cls = _Tag
+            formatter = _LegadoHtmlFormatter()
+            try:
+                import soupsieve as _selector_module
+
+                selector_module = _selector_module
+            except Exception:  # pragma: no cover - optional dependency
+                selector_module = None
+        except Exception:  # pragma: no cover - graceful alternative
+            soup_cls = None
+        BeautifulSoup = soup_cls
+        NavigableString = text_cls
+        Tag = tag_cls
+        _LEGADO_HTML_FORMATTER = formatter
+        _soupsieve = selector_module
+        _HTML_DEPS_LOADED = True
 
 _JS_RE = re.compile(r"@js\s*:|<js(?:\s|>)", re.IGNORECASE)
 _JS_TAG_RE = re.compile(r"<js(?:\s[^>]*)?>(.*?)</js\s*>", re.IGNORECASE | re.DOTALL)
@@ -312,6 +352,7 @@ def _js_value_text(value: Any) -> str:
 
 def _html_outer(value: Any) -> str:
     """Stringify a parsed node with Jsoup-style source attribute order."""
+    _ensure_html_dependencies()
     if (
         BeautifulSoup is not None
         and _LEGADO_HTML_FORMATTER is not None
@@ -1311,6 +1352,7 @@ def _html_content_to_text(value: str) -> str:
 # ---------------------------------------------------------------------------
 
 def _parse_html(text: str) -> Any:
+    _ensure_html_dependencies()
     if BeautifulSoup is None:
         raise ChannelError("缺少 HTML 解析依赖（beautifulsoup4）", "parse_error")
     try:
@@ -1362,6 +1404,7 @@ def _parse_root(text: str, *, prefer_json: bool = False) -> Any:
 
 
 def _tag_text(node: Any) -> str:
+    _ensure_html_dependencies()
     if isinstance(node, str):
         return node
     if BeautifulSoup is not None and isinstance(node, NavigableString):
@@ -1379,6 +1422,7 @@ def _tag_text(node: Any) -> str:
 
 
 def _node_value(node: Any, modifier: str | None) -> Any:
+    _ensure_html_dependencies()
     if modifier is None:
         return node
     if isinstance(node, Mapping):
@@ -1652,6 +1696,7 @@ def _translate_css(core: str) -> tuple[str, list[tuple[str, re.Pattern[str]]]]:
 
 
 def _select_nodes(current: list[Any], core: str) -> list[Any]:
+    _ensure_html_dependencies()
     core = core.strip()
     # Legado supports an explicit ``css:`` / ``@css:`` prefix (any case).
     if core[:4].lower() == "css:":
@@ -2748,6 +2793,7 @@ def extract_elements(
     page: int = 1,
 ) -> list[Any]:
     """Evaluate a field rule on a node and return raw values / Tags."""
+    _ensure_html_dependencies()
     if not isinstance(rule, str) or not rule.strip():
         return []
     rule = _strip_rule_plus(rule)
@@ -2887,6 +2933,7 @@ def extract_list(
     syntax (``-class.item@tag.a``).  ``extract_elements`` remains the raw
     lower-level helper; this wrapper is the public list entry point.
     """
+    _ensure_html_dependencies()
     if not isinstance(rule, str) or not rule.strip():
         return []
     text = _strip_rule_plus(rule)
@@ -3383,6 +3430,7 @@ def legado_search(
     js_state: Any = None,
 ) -> list[tuple[OnlineBookMeta, str]]:
     """Run a Legado search and return ``(meta, absolute_book_url)`` pairs."""
+    _ensure_html_dependencies()
     if not isinstance(source, Mapping):
         raise ChannelError("Legado 书源格式无效", "invalid_source")
     state = _js_state_for(source, js_state)
@@ -3533,6 +3581,7 @@ def legado_book_info(
     js_state: Any = None,
 ) -> tuple[OnlineBookMeta, str]:
     """Fetch book detail and return ``(meta, absolute_toc_url)``."""
+    _ensure_html_dependencies()
     if not isinstance(source, Mapping):
         raise ChannelError("Legado 书源格式无效", "invalid_source")
     state = _js_state_for(source, js_state)
@@ -3700,6 +3749,7 @@ def legado_toc(
     js_state: Any = None,
 ) -> list[OnlineChapter]:
     """Fetch a table of contents, following bounded ``nextTocUrl`` pages."""
+    _ensure_html_dependencies()
     if not isinstance(source, Mapping):
         raise ChannelError("Legado 书源格式无效", "invalid_source")
     state = _js_state_for(source, js_state)
@@ -4097,6 +4147,7 @@ def _extract_explore_results(
     http_client: Any,
     page: int,
 ) -> list[tuple[OnlineBookMeta, str]]:
+    _ensure_html_dependencies()
     list_rule = _field_rule(rule, "bookList", "list")
     if not list_rule:
         return []

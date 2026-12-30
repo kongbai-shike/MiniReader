@@ -22,14 +22,27 @@ from pathlib import Path
 from typing import Any, Iterable, Mapping
 
 from .channels.base import ChannelError
-from .legado_js import JS_RUNTIME_UNAVAILABLE_MESSAGE, js_engine_available
-from .legado_rules import source_uses_js
+from .legado_js import JS_RUNTIME_UNAVAILABLE_MESSAGE
 
 logger = logging.getLogger(__name__)
 
 STATE_FILENAME = "legado_sources.json"
 STATE_VERSION = 1
 JS_UNSUPPORTED_REASON = JS_RUNTIME_UNAVAILABLE_MESSAGE
+
+
+def js_engine_available() -> bool:
+    """Probe the optional JS runtime without importing it until needed."""
+    from . import legado_js
+
+    return bool(legado_js.js_engine_available())
+
+
+def source_uses_js(source: Mapping[str, Any]) -> bool:
+    """Inspect JS rules lazily; their HTML parser dependencies are heavy."""
+    from . import legado_rules
+
+    return bool(legado_rules.source_uses_js(source))
 
 
 def normalize_source_url(value: Any) -> str:
@@ -90,11 +103,19 @@ class LegadoSourceStore:
         self.path = self.data_dir / STATE_FILENAME
         self._lock = threading.RLock()
         self._records: dict[str, LegadoSourceRecord] = {}
-        self._load()
+        self._loaded = False
 
     # ------------------------------------------------------------ persistence
+    def _ensure_loaded(self) -> None:
+        if self._loaded:
+            return
+        with self._lock:
+            if not self._loaded:
+                self._load()
+
     def _load(self) -> None:
         if not self.path.exists():
+            self._loaded = True
             return
         try:
             payload = json.loads(self.path.read_text(encoding="utf-8"))
@@ -149,6 +170,8 @@ class LegadoSourceStore:
         except Exception as exc:  # noqa: BLE001 - corrupt state must never break the host
             logger.warning("cannot read %s: %s", self.path, exc)
             self._records = {}
+        finally:
+            self._loaded = True
 
     def _persist(self) -> None:
         entries = [record.as_dict(include_raw=True) for record in self._records.values()]
@@ -197,6 +220,7 @@ class LegadoSourceStore:
         default_enabled: bool = False,
         preserve_enabled: bool = False,
     ) -> dict[str, int]:
+        self._ensure_loaded()
         if not isinstance(json_text, str):
             raise ChannelError("Legado 书源内容必须是文本", "invalid_source")
         try:
@@ -323,6 +347,7 @@ class LegadoSourceStore:
 
     # -------------------------------------------------------------- querying
     def get_source(self, source_id: str) -> LegadoSourceRecord | None:
+        self._ensure_loaded()
         with self._lock:
             return self._records.get(str(source_id))
 
@@ -338,6 +363,7 @@ class LegadoSourceStore:
         offset: int = 0,
         limit: int | None = 200,
     ) -> list[LegadoSourceRecord]:
+        self._ensure_loaded()
         needle = str(keyword or "").strip().casefold()
         wanted_group = str(group or "").strip()
         try:
@@ -372,10 +398,12 @@ class LegadoSourceStore:
             return matched[start:] if count is None else matched[start : start + count]
 
     def groups(self) -> list[str]:
+        self._ensure_loaded()
         with self._lock:
             return sorted({r.group for r in self._records.values() if r.group})
 
     def stats(self) -> dict[str, int]:
+        self._ensure_loaded()
         with self._lock:
             records = list(self._records.values())
             return {
@@ -391,6 +419,7 @@ class LegadoSourceStore:
 
     # -------------------------------------------------------------- mutation
     def set_enabled(self, source_id: str, enabled: bool) -> bool:
+        self._ensure_loaded()
         with self._lock:
             record = self._records.get(str(source_id))
             if record is None:
@@ -407,6 +436,7 @@ class LegadoSourceStore:
             return True
 
     def batch_set_enabled(self, source_ids: Iterable[str], enabled: bool) -> dict[str, Any]:
+        self._ensure_loaded()
         updated = 0
         missing: list[str] = []
         rejected: list[str] = []
@@ -428,6 +458,7 @@ class LegadoSourceStore:
         return {"updated": updated, "missing": missing, "rejected": rejected}
 
     def remove_sources(self, source_ids: Iterable[str]) -> int:
+        self._ensure_loaded()
         removed = 0
         with self._lock:
             for source_id in source_ids:
@@ -438,6 +469,7 @@ class LegadoSourceStore:
         return removed
 
     def clear_all(self) -> int:
+        self._ensure_loaded()
         with self._lock:
             count = len(self._records)
             self._records.clear()
@@ -445,6 +477,7 @@ class LegadoSourceStore:
         return count
 
     def mark_checked(self, source_id: str, *, error: str = "", checked_at: float | None = None) -> bool:
+        self._ensure_loaded()
         with self._lock:
             record = self._records.get(str(source_id))
             if record is None:
@@ -460,6 +493,7 @@ class LegadoSourceStore:
         """Apply many check results with one atomic disk write."""
         if not updates:
             return 0
+        self._ensure_loaded()
         timestamp = time.time() if checked_at is None else float(checked_at)
         changed = 0
         with self._lock:
@@ -476,6 +510,7 @@ class LegadoSourceStore:
 
     def move_sources_top(self, source_ids: Iterable[str]) -> int:
         """Move selected sources to the front, preserving their current list order."""
+        self._ensure_loaded()
         with self._lock:
             selected_ids = {str(source_id) for source_id in source_ids}
             moved = [r for sid, r in self._records.items() if sid in selected_ids]
@@ -488,6 +523,7 @@ class LegadoSourceStore:
 
     def move_sources_bottom(self, source_ids: Iterable[str]) -> int:
         """Move selected sources to the end, preserving their current list order."""
+        self._ensure_loaded()
         with self._lock:
             selected_ids = {str(source_id) for source_id in source_ids}
             moved = [r for sid, r in self._records.items() if sid in selected_ids]
@@ -500,6 +536,7 @@ class LegadoSourceStore:
 
     def set_group(self, source_ids: Iterable[str], group: str) -> int:
         """Assign a group to selected sources and persist once."""
+        self._ensure_loaded()
         value = str(group or "").strip()
         wanted = {str(source_id) for source_id in source_ids}
         updated = 0
@@ -517,6 +554,7 @@ class LegadoSourceStore:
 
     def export_sources_json(self, source_ids: Iterable[str]) -> str:
         """Serialize selected raw source objects in the requested order."""
+        self._ensure_loaded()
         ordered_ids: list[str] = []
         seen: set[str] = set()
         for source_id in source_ids:
