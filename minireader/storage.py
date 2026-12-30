@@ -196,6 +196,10 @@ class Settings:
     # True：鼠标移出窗口时整窗 setWindowOpacity(0) 临时隐身，移回即恢复。这是**临时
     # 覆盖**，不改 opacity 字段，也不同于老板键的 hide()（真隐藏）。默认关闭。
     mouse_leave_hide: bool = False
+    # 防截图/防投屏保护（SetWindowDisplayAffinity）：肉眼看着完全正常，截图、录屏、
+    # 会议共享屏幕里看不到内容。它是“偏好”而不是“这次藏没藏”的会话状态（窗口始终
+    # 看得见，不存在重启后找不回来的风险），所以可以落盘，默认关闭以便用户自行截图。
+    capture_protection: bool = False
     # comics and PDFs
     #
     # These are the defaults a *new* comic or PDF opens with. The reading position
@@ -249,6 +253,10 @@ class Settings:
     # （MiniWindow._stealth_mode），和 boss_hidden 一样重启即关——一个重启后仍
     # 自动隐藏的窗口，在热键注册失败又没有托盘时是找不回来的。
     stealth_mode_key: str = "Ctrl+Shift+L"
+    # 摸鱼交互的全局开关。默认留空（和 hotkey_next 等一致），不抢组合键；穿透也可从
+    # 托盘菜单开关，老板键/托盘左键随时能解除穿透恢复鼠标点击。
+    hotkey_passthrough: str = ""
+    hotkey_work_disguise: str = ""
     # 隐私模式的唤醒键：按住它、同时鼠标在窗口矩形里，隐藏的窗口才显现出来。
     # 出厂值是**纯修饰键** 'Ctrl+Shift'——它从不注册给系统，只靠 GetAsyncKeyState
     # 轮询（注册 Ctrl+Shift 既会被 Windows 拒绝，也会抢走全系统的键盘），所以
@@ -396,6 +404,8 @@ HOTKEY_FIELDS: tuple[tuple[str, str, str], ...] = (
     # 隐私模式的快捷键。放在最后：它属于窗口分组里的那个小组，注册顺序上却
     # 和老板键同级——两者都是"整窗消失"的入口，谁先谁后都不影响语义。
     ("stealth_mode_key", "stealth_mode_key", "隐私模式（完全隐藏/恢复）"),
+    ("hotkey_passthrough", "hotkey_passthrough", "鼠标穿透（点穿到下层窗口）"),
+    ("hotkey_work_disguise", "hotkey_work_disguise", "工作伪装视图（日志/代码）"),
 )
 
 # (field name, label) for key specs that are *polled* instead of registered. They take
@@ -415,6 +425,7 @@ _BOOL_FIELDS = (
     "show_tray",
     "close_to_tray",
     "mouse_leave_hide",
+    "capture_protection",
     "comic_cover_alone",
 )
 

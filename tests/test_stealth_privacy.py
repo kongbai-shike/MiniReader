@@ -416,6 +416,256 @@ class TestWakeStateMachine(StealthTestCase):
         self.assertTrue(window.tray.stealth_state)
 
 
+class TestModalAutoHideGuard(StealthTestCase):
+    """模态 UI 打开时，隐私窗口的鼠标移出不得把它藏到对话框后面。"""
+
+    def test_open_dialog_wrapper_blocks_leave_hide_then_restores_timer(self) -> None:
+        window = self.make_window()
+        window.settings.mouse_leave_hide = True
+        window.settings.opacity = 70
+        window.apply_opacity(70, animate=False)
+        real_dialog = window_module.QFileDialog
+
+        class _FakeFileDialog:
+            @staticmethod
+            def getOpenFileName(*args, **kwargs):  # noqa: N802
+                self.assertEqual(window._modal_dialog_depth, 1)
+                self.assertTrue(window._is_auto_hide_suspended())
+                window.leaveEvent(QEvent(QEvent.Leave))
+                self.assertFalse(window._leave_hide_timer.isActive())
+                window._apply_leave_hide()
+                self.assertAlmostEqual(window.windowOpacity(), 0.7, places=2)
+                self.assertIsNone(window._opacity_before_hide)
+                return "", ""
+
+        window_module.QFileDialog = _FakeFileDialog
+        try:
+            window.open_dialog()
+        finally:
+            window_module.QFileDialog = real_dialog
+            _app.processEvents()
+        self.assertEqual(window._modal_dialog_depth, 0)
+        self.assertFalse(window._is_auto_hide_suspended())
+        window.leaveEvent(QEvent(QEvent.Leave))
+        self.assertTrue(window._leave_hide_timer.isActive())
+        window._cancel_leave_hide()
+
+    def test_open_dialog_wrapper_keeps_awake_stealth_window_until_picker_closes(self) -> None:
+        window = self.make_window()
+        self.enter_privacy(window)
+        self.freeze(window)
+        self.arm(window)
+        self.cursor_at(window._stealth_rect.center())
+        self.keys_down = True
+        window._stealth_tick()
+        self.assertTrue(window.isVisible())
+        self.assertTrue(window._stealth_awake)
+        self.keys_down = False
+        real_dialog = window_module.QFileDialog
+
+        class _FakeFileDialog:
+            @staticmethod
+            def getOpenFileName(*args, **kwargs):  # noqa: N802
+                self.cursor_outside(window._stealth_rect)
+                window._stealth_tick()
+                self.assertTrue(window.isVisible())
+                self.assertTrue(window._stealth_awake)
+                return "", ""
+
+        window_module.QFileDialog = _FakeFileDialog
+        try:
+            window.open_dialog()
+        finally:
+            window_module.QFileDialog = real_dialog
+            _app.processEvents()
+        self.cursor_outside(window._stealth_rect)
+        window._stealth_tick()
+        self.assertFalse(window.isVisible())
+        self.assertFalse(window._stealth_awake)
+
+    def test_modal_dialog_blocks_stealth_hide_but_not_wake_polling(self) -> None:
+        window = self.make_window()
+        self.enter_privacy(window)
+        self.freeze(window)
+        self.arm(window)
+        rect = window._stealth_rect
+
+        dialog = QDialog(window)
+        dialog.setModal(True)
+        dialog.show()
+        _app.processEvents()
+        try:
+            self.assertIs(QApplication.activeModalWidget(), dialog)
+
+            # 模态框开着也继续轮询：按住唤醒键仍能把被藏的主窗叫出来。
+            self.cursor_at(rect.center())
+            self.keys_down = True
+            window._stealth_tick()
+            self.assertTrue(window.isVisible())
+            self.assertTrue(window._stealth_awake)
+            self.assertTrue(dialog.isVisible())
+
+            # 本来移出就会立刻再藏；模态期间保持窗口和唤醒状态不动。
+            self.keys_down = False
+            self.cursor_outside(rect)
+            window._stealth_tick()
+            self.assertTrue(window.isVisible())
+            self.assertTrue(window._stealth_awake)
+
+            dialog.accept()
+            _app.processEvents()
+            self.assertIsNone(QApplication.activeModalWidget())
+
+            # 对话框关掉后的下一个心跳恢复正常判定。
+            window._stealth_tick()
+            self.assertFalse(window.isVisible())
+            self.assertFalse(window._stealth_awake)
+        finally:
+            dialog.close()
+            dialog.deleteLater()
+
+    def test_suspending_auto_hide_alone_keeps_stealth_awake_window_visible(self) -> None:
+        window = self.make_window()
+        self.enter_privacy(window)
+        self.freeze(window)
+        self.arm(window)
+        rect = window._stealth_rect
+        self.cursor_at(rect.center())
+        self.keys_down = True
+        window._stealth_tick()
+        self.assertTrue(window.isVisible())
+        self.keys_down = False
+        self.cursor_outside(rect)
+
+        with window.suspend_auto_hide():
+            window._stealth_tick()
+            self.assertTrue(window.isVisible())
+            self.assertTrue(window._stealth_awake)
+
+        window._stealth_tick()
+        self.assertFalse(window.isVisible())
+        self.assertFalse(window._stealth_awake)
+
+
+class TestStealthHitRect(StealthTestCase):
+    """隐私模式的命中矩形必须含原生窗体框架（标题栏 / 关闭按钮），不是客户区。"""
+
+    def test_host_frame_titlebar_and_close_area_wake_and_stay_awake(self) -> None:
+        window = self.make_window()
+        window.setGeometry(120, 140, 480, 360)
+        _app.processEvents()
+        client = QRect(window.geometry())
+        native_frame = client.adjusted(-8, -32, 8, 8)
+        real_frame_geometry = window.frameGeometry
+        window.frameGeometry = lambda: QRect(native_frame)
+        try:
+            self.enter_privacy(window)
+            self.assertEqual(window._stealth_rect, native_frame)
+            self.freeze(window)
+            self.arm(window)
+
+            # 标题栏与右上角关闭按钮都在 frameGeometry 里，却不在客户区 geometry 里。
+            title_point = QPoint(client.left() + 24, native_frame.top() + 10)
+            close_point = QPoint(native_frame.right() - 18, native_frame.top() + 16)
+            for point in (title_point, close_point):
+                self.assertFalse(client.contains(point))
+                self.assertTrue(native_frame.contains(point))
+                self.cursor_at(point)
+                self.assertTrue(window._cursor_in_stealth_rect())
+
+            self.cursor_at(title_point)
+            self.keys_down = True
+            window._stealth_tick()
+            self.assertTrue(window.isVisible())
+            self.assertTrue(window._stealth_awake)
+
+            # 醒着时继续压住关闭按钮也不隐身。
+            self.keys_down = False
+            self.cursor_at(close_point)
+            window._stealth_tick()
+            self.assertTrue(window.isVisible())
+            self.assertTrue(window._stealth_awake)
+
+            # 真正离开原生框架才隐藏；之后用同一框架快照仍能在标题栏上唤醒。
+            self.cursor_at(QPoint(native_frame.right() + 2, native_frame.top() - 2))
+            window._stealth_tick()
+            self.assertFalse(window.isVisible())
+            self.assertFalse(window._stealth_awake)
+            self.cursor_at(title_point)
+            self.assertTrue(window._cursor_in_stealth_rect())
+            self.keys_down = True
+            window._stealth_tick()
+            self.assertTrue(window.isVisible())
+        finally:
+            window.frameGeometry = real_frame_geometry
+            if window._stealth_mode:
+                window.toggle_stealth_mode()
+
+    def test_owned_tool_window_frame_titlebar_is_hit_and_restored_from_snapshot(self) -> None:
+        window = self.make_window()
+        window.setGeometry(100, 100, 320, 371)
+        _app.processEvents()
+        self.enter_privacy(window)
+        self.freeze(window)
+        self.arm(window)
+        self.cursor_at(window._stealth_rect.center())
+        self.keys_down = True
+        window._stealth_tick()
+        self.assertTrue(window._stealth_awake)
+
+        tool = QWidget(window)
+        tool.setWindowFlags(Qt.Tool | Qt.WindowTitleHint | Qt.WindowCloseButtonHint)
+        tool.setGeometry(780, 180, 500, 400)
+        tool.show()
+        _app.processEvents()
+        try:
+            client = QRect(tool.geometry())
+            native_frame = client.adjusted(-10, -42, 10, 12)
+            real_frame_geometry = tool.frameGeometry
+            tool.frameGeometry = lambda: QRect(native_frame)
+
+            title_point = QPoint(client.left() + 30, native_frame.top() + 12)
+            close_point = QPoint(native_frame.right() - 20, native_frame.top() + 16)
+            for point in (title_point, close_point):
+                self.assertFalse(client.contains(point))
+                self.assertTrue(native_frame.contains(point))
+                self.cursor_at(point)
+                self.assertTrue(window._cursor_in_stealth_rect())
+
+            self.keys_down = False
+            self.cursor_at(title_point)
+            window._stealth_tick()
+            self.assertTrue(window.isVisible())
+            self.assertTrue(tool.isVisible())
+            self.assertTrue(window._stealth_awake)
+
+            # 离开整个原生框架 -> 全部藏起来，并记下含标题栏的矩形。
+            outside = QPoint(native_frame.right() + 3, native_frame.top() + 12)
+            self.cursor_at(outside)
+            window._stealth_tick()
+            self.assertFalse(window.isVisible())
+            self.assertFalse(tool.isVisible())
+            self.assertFalse(window._stealth_awake)
+            self.assertEqual(window._stealth_child_rects[id(tool)][1], native_frame)
+
+            # 隐藏时（工具窗不可见）标题栏仍属于保存的命中快照；
+            # 按住唤醒键移入即可把宿主与附属窗一起叫醒。
+            self.cursor_at(close_point)
+            self.assertTrue(window._cursor_in_stealth_rect())
+            self.keys_down = True
+            window._stealth_tick()
+            self.assertTrue(window.isVisible())
+            self.assertTrue(tool.isVisible())
+            self.assertTrue(window._stealth_awake)
+
+            tool.frameGeometry = real_frame_geometry
+        finally:
+            if window._stealth_mode:
+                window.toggle_stealth_mode()
+            tool.close()
+            tool.deleteLater()
+
+
 class TestHotkeyConflictSave(StealthTestCase):
     """「确定」的两种结局：冲突就回滚并弹小窗口，不冲突就保存但继续开着。"""
 

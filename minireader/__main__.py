@@ -22,6 +22,7 @@ USAGE = """MiniReader - 悬浮摸鱼阅读器
     Ctrl+T         章节目录（再按一次收起）
     Ctrl+B         在当前位置加一个书签
     Ctrl+Shift+Space  自动滚动 开始 / 暂停
+    Ctrl+Shift+D   工作伪装视图：日志 / 代码注释 切换（托盘菜单还可开关防投屏与鼠标穿透）
     Ctrl+← / Ctrl+→   上一章 / 下一章
 """
 
@@ -175,6 +176,8 @@ def hotkey_actions(window, settings) -> dict[str, object]:
     return {
         "boss_key": window.toggle_boss,
         "stealth_mode_key": window.toggle_stealth_mode,
+        "hotkey_passthrough": window.toggle_mouse_passthrough,
+        "hotkey_work_disguise": window.toggle_work_disguise,
         "hotkey_next": lambda: window.step_chapter(1),
         "hotkey_prev": lambda: window.step_chapter(-1),
         # `settings.opacity` is read when the chord is pressed, not when this table is
@@ -372,6 +375,7 @@ def main(argv: list[str] | None = None, *, app=None, on_ready=None) -> int:
         ("Ctrl+Shift+Space", "自动滚动", lambda w: w.toggle_autoscroll()),
         ("Ctrl+Left", "上一章", lambda w: w.step_chapter(-1)),
         ("Ctrl+Right", "下一章", lambda w: w.step_chapter(1)),
+        ("Ctrl+Shift+D", "工作伪装视图", lambda w: w.toggle_work_disguise()),
     )
     shortcuts = []
     for sequence, _label, action in local:

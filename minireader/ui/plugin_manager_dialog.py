@@ -331,6 +331,10 @@ class PluginManagerDialog(QDialog):
         self.modules_page = self.modules_panel
         self.tabs.addTab(self.modules_panel, "独立模块")
         self.modules_tab_index = self.tabs.indexOf(self.modules_panel)
+        # Closing the dialog must not leave a download/install worker updating a
+        # hidden (or about-to-be-destroyed) panel.  The signal also fires for
+        # Esc, the title-bar close button and programmatic accept()/reject().
+        self.finished.connect(self._on_finished)
 
         self._status_message = ""
         self.refresh()
@@ -347,6 +351,15 @@ class PluginManagerDialog(QDialog):
                 panel.apply_theme()
             except RuntimeError:
                 pass
+
+    def shutdown_tasks(self) -> None:
+        """Detach background module workers before the dialog is discarded."""
+        panel = getattr(self, "modules_panel", None)
+        if panel is not None:
+            panel.shutdown_tasks()
+
+    def _on_finished(self, *_args) -> None:
+        self.shutdown_tasks()
 
     def refresh(self, select_id: str | None = None) -> None:
         """Rebuild the plugin list from ``manager.records`` after any operation."""

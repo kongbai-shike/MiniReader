@@ -36,6 +36,7 @@ from minireader.qt import (  # noqa: E402
     EDGE_TOP,
     QApplication,
     QColor,
+    QDialog,
     QEnterEvent,
     QEvent,
     QGroupBox,
@@ -57,6 +58,7 @@ from minireader.qt import (  # noqa: E402
 )
 
 from minireader import snap as snapmod  # noqa: E402
+from minireader import win32  # noqa: E402
 from minireader.core.model import book_id  # noqa: E402
 from minireader.hotkeys import (  # noqa: E402
     HotkeyError,
@@ -1755,6 +1757,103 @@ class TestLeaveHide(WindowTestCase):
         self.assertAlmostEqual(window._opacity_before_hide, 0.6, places=2)
         window.enterEvent(_enter_event())
         self.assertAlmostEqual(window.windowOpacity(), 0.6, places=2)
+
+    def test_open_dialog_guard_suspends_hide_and_restores_a_hidden_window(self) -> None:
+        """打开对话框期间不计时、不降透明度；若已经隐到下限，进入守卫就恢复可读。"""
+        window = self._armed_window(opacity=70)
+        window.leaveEvent(QEvent(QEvent.Leave))
+        window._apply_leave_hide()
+        assert_at_leave_hide_floor(self, window)
+
+        with window.suspend_auto_hide():
+            self.assertEqual(window._modal_dialog_depth, 1)
+            self.assertTrue(window._is_auto_hide_suspended())
+            self.assertAlmostEqual(window.windowOpacity(), 0.7, places=2)
+            self.assertIsNone(window._opacity_before_hide)
+            # 重入（例如模态框里又开一个文件选择器）不会丢掉第一层守卫。
+            with window.suspend_auto_hide():
+                self.assertEqual(window._modal_dialog_depth, 2)
+                window._apply_leave_hide()
+                self.assertAlmostEqual(window.windowOpacity(), 0.7, places=2)
+            self.assertEqual(window._modal_dialog_depth, 1)
+            self.assertTrue(window._is_auto_hide_suspended())
+
+        self.assertEqual(window._modal_dialog_depth, 0)
+        self.assertFalse(window._is_auto_hide_suspended())
+        self.assertAlmostEqual(window.windowOpacity(), 0.7, places=2)
+        self.assertFalse(window._leave_hide_timer.isActive())
+
+    def test_open_dialog_guard_is_exception_safe(self) -> None:
+        window = self._armed_window(opacity=80)
+        with self.assertRaisesRegex(RuntimeError, "dialog failed"):
+            with window.suspend_auto_hide():
+                self.assertEqual(window._modal_dialog_depth, 1)
+                raise RuntimeError("dialog failed")
+        self.assertEqual(window._modal_dialog_depth, 0)
+        window.leaveEvent(QEvent(QEvent.Leave))
+        self.assertTrue(window._leave_hide_timer.isActive())
+        window._cancel_leave_hide()
+
+    def test_plain_dialog_flag_alone_does_not_suppress_leave_hide(self) -> None:
+        """_dialog_open 也用于非模态对话框，不能拿它当模态守卫。"""
+        window = self._armed_window(opacity=70)
+        window._dialog_open = True
+        self.assertFalse(window._is_auto_hide_suspended())
+        window.leaveEvent(QEvent(QEvent.Leave))
+        self.assertTrue(window._leave_hide_timer.isActive())
+        window._cancel_leave_hide()
+
+    def test_active_qt_modal_dialog_blocks_leave_hide_until_closed(self) -> None:
+        window = self._armed_window(opacity=70)
+        dialog = QDialog(window)
+        dialog.setModal(True)
+        try:
+            dialog.show()
+            _app.processEvents()
+            self.assertIs(QApplication.activeModalWidget(), dialog)
+
+            window.leaveEvent(QEvent(QEvent.Leave))
+            self.assertFalse(window._leave_hide_timer.isActive())
+            window._apply_leave_hide()
+            self.assertAlmostEqual(window.windowOpacity(), 0.7, places=2)
+            self.assertIsNone(window._opacity_before_hide)
+
+            dialog.accept()
+            _app.processEvents()
+            self.assertIsNone(QApplication.activeModalWidget())
+            window.leaveEvent(QEvent(QEvent.Leave))
+            self.assertTrue(window._leave_hide_timer.isActive())
+            window._cancel_leave_hide()
+        finally:
+            dialog.close()
+            dialog.deleteLater()
+
+    def test_native_modal_dialog_blocks_leave_hide(self) -> None:
+        """Qt 看不见 Win32 文件对话框时，window 必须查询原生所有者关系。"""
+        window = self._armed_window(opacity=65)
+        real_is_windows = win32.IS_WINDOWS
+        real_probe = win32.has_owned_native_modal_dialog
+        seen: list[list[int]] = []
+
+        def fake_probe(hwnds) -> bool:
+            seen.append(list(hwnds))
+            return True
+
+        win32.IS_WINDOWS = True
+        win32.has_owned_native_modal_dialog = fake_probe
+        try:
+            self.assertIsNone(QApplication.activeModalWidget())
+            self.assertTrue(window._is_auto_hide_suspended())
+            window.leaveEvent(QEvent(QEvent.Leave))
+            self.assertFalse(window._leave_hide_timer.isActive())
+            window._apply_leave_hide()
+            self.assertAlmostEqual(window.windowOpacity(), 0.65, places=2)
+            self.assertTrue(seen)
+            self.assertEqual(seen[-1][0], win32.hwnd_of(window))
+            self.assertGreater(seen[-1][0], 0)
+        finally:
+            win32.IS_WINDOWS = real_is_windows
+            win32.has_owned_native_modal_dialog = real_probe
 
 
 class TestTrayWiring(WindowTestCase):

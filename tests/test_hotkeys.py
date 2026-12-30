@@ -381,6 +381,12 @@ class _StubWindow:
     def toggle_stealth_mode(self) -> None:
         self.calls.append("stealth")
 
+    def toggle_mouse_passthrough(self) -> None:
+        self.calls.append("passthrough")
+
+    def toggle_work_disguise(self) -> None:
+        self.calls.append("work_disguise")
+
     def step_chapter(self, delta: int) -> None:
         self.calls.append(f"chapter{delta:+d}")
 
@@ -416,6 +422,12 @@ class TestHotkeyDispatch(unittest.TestCase):
         actions["boss_key"]()
         actions["stealth_mode_key"]()
         self.assertEqual(self.window.calls, ["boss", "stealth"])
+
+    def test_the_passthrough_and_work_disguise_chords_reach_their_actions(self) -> None:
+        actions = self.actions()
+        actions["hotkey_passthrough"]()
+        actions["hotkey_work_disguise"]()
+        self.assertEqual(self.window.calls, ["passthrough", "work_disguise"])
 
     def test_chapter_chords_carry_a_direction(self) -> None:
         actions = self.actions()

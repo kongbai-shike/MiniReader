@@ -170,6 +170,9 @@ class TrayIcon(QSystemTrayIcon):
     settingsRequested = Signal()
     quitRequested = Signal()
     opacityRequested = Signal(int)
+    captureProtectionRequested = Signal()
+    passthroughRequested = Signal()
+    workDisguiseRequested = Signal(str)
 
     def __init__(self, parent=None, *, title: str = "MiniReader") -> None:
         # 两套图标都留在实例上：正常态是现有图标（打包时随附的 .ico，和 exe 图标一致），
@@ -193,6 +196,25 @@ class TrayIcon(QSystemTrayIcon):
         self._opacity_menu = self._menu.addMenu("不透明度")
         for preset in OPACITY_PRESETS:
             self._opacity_menu.addAction(f"{preset}%", lambda p=preset: self.opacityRequested.emit(p))
+        self._capture_protection_action = self._menu.addAction(
+            "防截图/防投屏保护", self.captureProtectionRequested.emit
+        )
+        self._capture_protection_action.setCheckable(True)
+        self._passthrough_action = self._menu.addAction(
+            "鼠标穿透（点穿到下层）", self.passthroughRequested.emit
+        )
+        self._passthrough_action.setCheckable(True)
+        self._disguise_menu = self._menu.addMenu("工作伪装视图")
+        self._disguise_actions = {}
+        for kind, label in (("off", "关闭"), ("log", "服务日志"), ("code", "代码注释")):
+            action = self._disguise_menu.addAction(
+                label, lambda k=kind: self.workDisguiseRequested.emit(k)
+            )
+            action.setCheckable(True)
+            self._disguise_actions[kind] = action
+        self.set_capture_protection_state(False)
+        self.set_passthrough_state(False)
+        self.set_work_disguise_state("off")
         self._menu.addSeparator()
         self._menu.addAction("设置…", self.settingsRequested.emit)
         self._menu.addSeparator()
@@ -254,6 +276,20 @@ class TrayIcon(QSystemTrayIcon):
 
     def set_opacity(self, percent: int) -> None:
         self._opacity = int(percent)
+
+    def set_capture_protection_state(self, on: bool) -> None:
+        self._capture_protection_action.setChecked(bool(on))
+
+    def set_passthrough_state(self, on: bool) -> None:
+        on = bool(on)
+        self._passthrough_action.setChecked(on)
+        self._passthrough_action.setText(
+            "鼠标穿透：已开启（点此恢复鼠标）" if on else "鼠标穿透（点穿到下层）"
+        )
+
+    def set_work_disguise_state(self, kind: str) -> None:
+        for key, action in self._disguise_actions.items():
+            action.setChecked(key == kind)
 
     def _on_activated(self, reason) -> None:
         """Single click AND double click both restore - the usual tray expectation."""

@@ -43,10 +43,19 @@ from ctypes import wintypes
 IS_WINDOWS = sys.platform == "win32"
 
 GWL_EXSTYLE = -20
+WS_EX_TRANSPARENT = 0x00000020
 WS_EX_LAYERED = 0x00080000
 WS_EX_TOOLWINDOW = 0x00000080
 WS_EX_APPWINDOW = 0x00040000
 LWA_ALPHA = 0x00000002
+
+# SetWindowDisplayAffinity() values. WDA_MONITOR (Windows 7+) blacks the window out
+# in captures; WDA_EXCLUDEFROMCAPTURE (Windows 10 2004+) removes it from captures
+# entirely while it stays fully visible on the physical monitor.
+WDA_NONE = 0x00000000
+WDA_MONITOR = 0x00000001
+WDA_EXCLUDEFROMCAPTURE = 0x00000011
+GW_OWNER = 0x00000004
 
 SWP_NOSIZE = 0x0001
 SWP_NOMOVE = 0x0002
@@ -111,6 +120,21 @@ if IS_WINDOWS:  # pragma: no cover - exercised on the real platform
 
     _user32.IsWindowVisible.argtypes = [wintypes.HWND]
     _user32.IsWindowVisible.restype = wintypes.BOOL
+    _user32.IsWindow.argtypes = [wintypes.HWND]
+    _user32.IsWindow.restype = wintypes.BOOL
+    _user32.IsWindowEnabled.argtypes = [wintypes.HWND]
+    _user32.IsWindowEnabled.restype = wintypes.BOOL
+    _user32.GetLastActivePopup.argtypes = [wintypes.HWND]
+    _user32.GetLastActivePopup.restype = wintypes.HWND
+    _user32.GetWindow.argtypes = [wintypes.HWND, wintypes.UINT]
+    _user32.GetWindow.restype = wintypes.HWND
+
+    # SetWindowDisplayAffinity exists since Windows 7, resolved defensively like
+    # GetDpiForWindow so an unexpected user32 can never break import.
+    _set_display_affinity = getattr(_user32, "SetWindowDisplayAffinity", None)
+    if _set_display_affinity is not None:
+        _set_display_affinity.argtypes = [wintypes.HWND, wintypes.DWORD]
+        _set_display_affinity.restype = wintypes.BOOL
 
     # GetDpiForWindow is Windows 10 1607+. Present on any supported machine, but
     # resolved defensively so an older user32 cannot break import.
@@ -130,6 +154,7 @@ else:  # pragma: no cover
     _user32 = None
     _set_long = _get_long = _get_dpi = None
     _get_async_key_state = None
+    _set_display_affinity = None
 
 
 def hwnd_of(widget) -> int:
@@ -239,6 +264,142 @@ def is_window_visible(hwnd: int) -> bool:
         return False
 
 
+def _positive_hwnd(value) -> int:
+    try:
+        if isinstance(value, bool):
+            return 0
+        result = int(value)
+    except (TypeError, ValueError, OverflowError):
+        return 0
+    return result if result > 0 else 0
+
+
+def has_owned_native_modal_dialog(hwnds) -> bool:
+    """Does one of these visible windows own a visible native modal popup?
+
+    Windows disables the owner while a native dialog (for example the IFileDialog
+    behind QFileDialog) is running. A disabled window alone is not enough: a
+    minimised or busy window must not stop mouse-leave hiding. So require the
+    second signal too - GetLastActivePopup returns a different, visible window
+    whose GW_OWNER chain leads back into the supplied host/owned-window set.
+    Read-only, best-effort and always False off Windows or on malformed input.
+    """
+    if not IS_WINDOWS or _user32 is None:
+        return False
+    try:
+        owners = {
+            hwnd for hwnd in (_positive_hwnd(value) for value in hwnds) if hwnd
+        }
+        if not owners:
+            return False
+        for owner in owners:
+            try:
+                owner_hwnd = wintypes.HWND(owner)
+                if not _user32.IsWindow(owner_hwnd):
+                    continue
+                if not _user32.IsWindowVisible(owner_hwnd):
+                    continue
+                if _user32.IsWindowEnabled(owner_hwnd):
+                    continue
+                popup = _user32.GetLastActivePopup(owner_hwnd)
+                popup_hwnd = _positive_hwnd(popup)
+                if not popup_hwnd or popup_hwnd == owner:
+                    continue
+                if not _user32.IsWindow(wintypes.HWND(popup_hwnd)):
+                    continue
+                if not _user32.IsWindowVisible(wintypes.HWND(popup_hwnd)):
+                    continue
+                current = popup_hwnd
+                for _ in range(32):
+                    if current in owners:
+                        return True
+                    parent = _user32.GetWindow(wintypes.HWND(current), GW_OWNER)
+                    parent_hwnd = _positive_hwnd(parent)
+                    if not parent_hwnd or parent_hwnd == current:
+                        break
+                    current = parent_hwnd
+            except Exception:  # noqa: BLE001 - one stale handle must not stop the scan
+                continue
+        return False
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def set_capture_protection(hwnd: int, enabled: bool) -> str:
+    """Exclude (or un-exclude) this window from screen capture and screen sharing.
+
+    Unlike hiding (`hide()`) or fading to alpha 0.01, display affinity leaves the
+    window completely visible and interactive on the physical screen: only capture
+    paths (PrintScreen, Snipping Tool, QQ/WeChat screenshots, Teams/Meeting screen
+    share, OBS) stop seeing its content.
+
+    Returns a status string rather than a bare bool so the caller can tell the user
+    *how* it is protected:
+
+    * ``"excluded"``    - ``WDA_EXCLUDEFROMCAPTURE`` accepted: window absent from capture.
+    * ``"black"``       - fallback ``WDA_MONITOR`` accepted: window is a black box in capture.
+    * ``"off"``         - protection successfully removed.
+    * ``"unsupported"`` - non-Windows, no HWND, missing API or every Win32 call failed.
+
+    Never raises. Note that native child HWNDs hosted by heavyweight embedded
+    renderers (Chromium/WebEngine, WebView2) may need their own HWNDs covered; this
+    covers the widget HWND it is given.
+    """
+    if not IS_WINDOWS or not hwnd or _user32 is None or _set_display_affinity is None:
+        return "unsupported"
+    try:
+        target = wintypes.HWND(hwnd)
+        if not enabled:
+            ok = bool(_set_display_affinity(target, WDA_NONE))
+            return "off" if ok else "unsupported"
+        if bool(_set_display_affinity(target, WDA_EXCLUDEFROMCAPTURE)):
+            return "excluded"
+        # Windows 10 builds before 2004 reject 0x11 with ERROR_INVALID_PARAMETER;
+        # blacking out capture is still far safer than leaking the page.
+        if bool(_set_display_affinity(target, WDA_MONITOR)):
+            return "black"
+        return "unsupported"
+    except Exception:  # noqa: BLE001
+        return "unsupported"
+
+
+def set_mouse_passthrough(hwnd: int, enabled: bool) -> bool:
+    """Make mouse clicks fall through this window to the application underneath.
+
+    `WS_EX_TRANSPARENT` alone only controls paint order on some window classes; the
+    reliable hit-test bypass is `WS_EX_TRANSPARENT` on a *layered* window. So enabling
+    adds both `WS_EX_LAYERED` and `WS_EX_TRANSPARENT` and calls `SetWindowPos` with
+    `SWP_FRAMECHANGED` (without it Windows caches the old non-client style).
+
+    Disabling removes **only** `WS_EX_TRANSPARENT`, never `WS_EX_LAYERED`: Qt may be
+    relying on `WS_EX_LAYERED` for `windowOpacity` < 100% right now. Qt itself drops
+    `WS_EX_LAYERED` when opacity returns to 100%, so callers that keep passthrough on
+    across opacity changes should re-assert `set_mouse_passthrough(hwnd, True)` after
+    changing opacity (the call is idempotent).
+
+    Never raises; returns False off Windows or when the style change cannot be applied.
+    """
+    if not IS_WINDOWS or not hwnd or _user32 is None or _set_long is None or _get_long is None:
+        return False
+    try:
+        target = wintypes.HWND(hwnd)
+        ex = int(_get_long(target, GWL_EXSTYLE))
+        if enabled:
+            wanted = ex | WS_EX_LAYERED | WS_EX_TRANSPARENT
+        else:
+            wanted = ex & ~WS_EX_TRANSPARENT
+        _set_long(target, GWL_EXSTYLE, wanted)
+        _user32.SetWindowPos(
+            target, None, 0, 0, 0, 0, _SWP_QUIET | SWP_FRAMECHANGED
+        )
+        actual = int(_get_long(target, GWL_EXSTYLE))
+        if enabled:
+            return bool(actual & WS_EX_TRANSPARENT)
+        return not bool(actual & WS_EX_TRANSPARENT)
+    except Exception:  # noqa: BLE001
+        return False
+
+
 def device_pixel_ratio(hwnd: int, fallback: float = 1.0) -> float:
     """The window's DPI scale (1.0 at 96 dpi, 1.5 at 150%)."""
     if not IS_WINDOWS or not hwnd or _get_dpi is None:
@@ -331,4 +492,6 @@ def describe() -> str:
         have.append("GetDpiForWindow")
     if hasattr(_user32, "SetWindowLongPtrW"):
         have.append("SetWindowLongPtrW")
+    if _set_display_affinity is not None:
+        have.append("SetWindowDisplayAffinity")
     return "user32 已加载" + (f"（{', '.join(have)}）" if have else "")

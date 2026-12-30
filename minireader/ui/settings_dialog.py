@@ -1216,6 +1216,20 @@ class SettingsDialog(QDialog):
         leave_hide_note.setWordWrap(True)
         form.addRow("", leave_hide_note)
 
+        # 防截图 / 防投屏保护（SetWindowDisplayAffinity）。和上面的“藏起来”不同，
+        # 它让窗口在你眼前完全正常，只是从截图/录屏/会议共享画面里消失。
+        self.capture_check = QCheckBox("防截图 / 防投屏保护（共享屏幕时不露馅）")
+        self.capture_check.setChecked(bool(s.capture_protection))
+        form.addRow("", self.capture_check)
+        capture_note = QLabel(
+            "开启后你自己看屏幕完全正常，但系统截图、QQ/微信截图、录屏和会议共享屏幕"
+            "看不到窗口内容（Windows 10 2004+ 直接从采集画面移除；更旧的系统降级为黑框）。"
+            "日常想自己截图存段落时先关掉它。托盘菜单也能一键开关。"
+        )
+        capture_note.setObjectName("Muted")
+        capture_note.setWordWrap(True)
+        form.addRow("", capture_note)
+
         self.tray_check = QCheckBox("显示托盘图标")
         self.tray_check.setChecked(bool(s.show_tray))
         self.tray_check.toggled.connect(self._on_recovery_toggled)
@@ -1685,6 +1699,7 @@ class SettingsDialog(QDialog):
         s.disguise_title = self.title_edit.text()
         s.show_tray = bool(self.tray_check.isChecked())
         s.mouse_leave_hide = bool(self.leave_hide_check.isChecked())
+        s.capture_protection = bool(self.capture_check.isChecked())
         s.always_on_top = bool(self.on_top_check.isChecked())
         s.hide_from_taskbar = bool(self.taskbar_check.isChecked())
         for name, _field, _label in HOTKEY_FIELDS:
@@ -1751,6 +1766,7 @@ class SettingsDialog(QDialog):
         self.title_edit.setText(fresh.disguise_title)
         self.tray_check.setChecked(fresh.show_tray)
         self.leave_hide_check.setChecked(fresh.mouse_leave_hide)
+        self.capture_check.setChecked(fresh.capture_protection)
         self.on_top_check.setChecked(fresh.always_on_top)
         self.taskbar_check.setChecked(fresh.hide_from_taskbar)
         for name, _field, _label in HOTKEY_FIELDS:

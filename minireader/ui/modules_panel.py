@@ -1,4 +1,4 @@
-"""「扩展模块」面板：安装、更新与启停 ``minireader.modules`` sidecar。
+"""「独立模块」面板：安装、更新与启停 ``minireader.modules`` sidecar。
 
 界面只做编排：文件校验、下载、安装与进程协议全部由纯 Python 的
 ``ModuleInstaller`` / ``SidecarHost`` 完成。列表操作交给守护工作线程，结果
@@ -128,7 +128,7 @@ def _stylesheet() -> str:
 
 
 class ModulesPanelWidget(QWidget):
-    """扩展模块管理页，可独立实例化，也可嵌入 :class:`PluginManagerDialog`。"""
+    """独立模块管理页，可独立实例化，也可嵌入 :class:`PluginManagerDialog`。"""
 
     from ..qt import Signal as _Signal
 
@@ -167,7 +167,7 @@ class ModulesPanelWidget(QWidget):
         root.setContentsMargins(12, 10, 12, 10)
         root.setSpacing(7)
 
-        title = QLabel("扩展模块", self)
+        title = QLabel("独立模块", self)
         title.setObjectName("ModulesTitle")
         hint = QLabel(
             "模块是独立进程；安装或移除模块不会改动阅读器本体。请只安装可信来源的模块。",

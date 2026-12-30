@@ -53,6 +53,7 @@ edge presses.
 
 from __future__ import annotations
 
+import contextlib
 import logging
 import os
 import threading
@@ -67,6 +68,17 @@ from ..core.book_base import KIND_COMIC, KIND_TEXT
 from ..core.formats import DUAL_IDENTITY_EXTS, _ext_of, dialog_filters, support_note
 from ..core.images import folder_has_images
 from ..core.model import Book, BookError, Progress, book_id, human_size
+from ..disguise import (
+    DISGUISE_CODE,
+    DISGUISE_KINDS,
+    DISGUISE_LOG,
+    DISGUISE_OFF,
+    DISGUISE_STATUS_TEXT,
+    DISGUISE_TITLE_LABELS,
+    DISGUISE_WINDOW_TITLES,
+    format_work_disguise,
+    next_disguise_kind,
+)
 from ..core.opener import (
     PDF_COMIC,
     PDF_TEXT,
@@ -118,6 +130,13 @@ from ..qt import (
     QWidget,
     Signal,
     Qt,
+    PROPORTIONAL_HEIGHT,
+    QFrame,
+    QGraphicsOpacityEffect,
+    QTextBlockFormat,
+    QTextCursor,
+    QTextEdit,
+    QTextOption,
     EVENT_ACTIVATION_CHANGE,
     EVENT_WIN_ID_CHANGE,
     enum_value,
@@ -684,6 +703,15 @@ class MiniWindow(QWidget):
         # 防偷窥快捷键自己是否注册成功。和 _boss_available 分开记：两者是两条独立的
         # 回家路，托盘在时任何一条都够用，所以不能用老板键的结果去顶替。
         self._stealth_available = False
+        # ---- 摸鱼三件套的运行状态（鼠标穿透与工作伪装绝不落盘）--------------
+        # _mouse_passthrough   鼠标穿透当前是否生效；重启必须为 False，否则窗口点不回来。
+        # _passthrough_hotkey_available  穿透专用全局热键是否注册成功（由 results 刷新）。
+        # _capture_protection_state      win32.set_capture_protection 最近一次返回的状态。
+        self._mouse_passthrough = False
+        self._passthrough_hotkey_available = False
+        self._capture_protection_state = "off"
+        self._work_disguise_mode = DISGUISE_OFF
+        self._disguise_effect: QGraphicsOpacityEffect | None = None
         # ---- 隐私模式的状态机（全部是会话状态，不落盘）------------------
         # _stealth_rect   进入那一刻的窗口矩形（Qt 逻辑坐标）。隐藏之后用户不可能
         #                 再移动窗口，所以不需要动态更新。
@@ -726,6 +754,10 @@ class MiniWindow(QWidget):
         self._resize_start_pos = None
         self._resize_start_geom = None
         self._dialog_open = False
+        # Nested modal-dialog guard for automatic hiding. Deliberately separate from
+        # _dialog_open, whose existing boolean meaning is also used by non-modal
+        # dialogs and active-window opacity decisions.
+        self._modal_dialog_depth = 0
         # 打开中的设置对话框（没有就是 None）。顶栏 🌙 与设置页下拉是两个入口，
         # 靠它把主题状态互相灌过去，免得两处显示不一致。
         self._settings_dialog = None
@@ -810,6 +842,7 @@ class MiniWindow(QWidget):
         self._parked_bar.setVisible(False)
 
         self._build_ui()
+        self._build_work_disguise_view()
         # 滚动器只拿正文的滚动条，不拿 ReaderView 本身：这样它和滚轮的缓动动画
         # （_animate_to / _cancel_anim）没有任何耦合，谁动滚动条谁负责，不会互相取消。
         self._bind_autoscroller(self.reader.scrollbar())
@@ -819,6 +852,7 @@ class MiniWindow(QWidget):
         self._restore_geometry()
         self.apply_disguise()
         self.apply_opacity(self.settings.target_opacity(active=True), animate=False)
+        self.apply_capture_protection()
         # 插件在界面搭好后再启动：on_load / on_enable 可能立刻注册入口或
         # 通过 ctx.show_message 往状态栏写字，那时这些控件必须已经存在。
         self._init_modules(module_installer, sidecar_host)
@@ -1710,6 +1744,7 @@ class MiniWindow(QWidget):
         self.apply_background()
         # 正文选中底色与文字色随主题走；apply_style 会保留字符锚点。
         self.reader.apply_style(self.settings)
+        self._sync_work_disguise_style()
         # 目录高亮条是 paint 出来的，得让面板重画。
         self._refresh_toc()
         self._sync_theme_controls()
@@ -1812,8 +1847,11 @@ class MiniWindow(QWidget):
         source = settings if settings is not None else self.settings
         if not source.translucent_bg:
             self.reader.apply_content_alpha(255)
+            self._apply_disguise_content_alpha(255)
             return
-        self.reader.apply_content_alpha(max(0, min(int(source.content_alpha), 255)))
+        value = max(0, min(int(source.content_alpha), 255))
+        self.reader.apply_content_alpha(value)
+        self._apply_disguise_content_alpha(value)
 
     def preview_content_alpha(self, alpha: int) -> None:
         """拖动内容透明度滑块的实时预览：只调正文的 effect，不写回 settings。"""
@@ -1901,6 +1939,9 @@ class MiniWindow(QWidget):
         if self._gesture_active:
             self._gesture_resized = True
         self._snap_timer.stop()
+        view = getattr(self, "_disguise_view", None)
+        if view is not None:
+            view.setGeometry(self._reader_stack.geometry())
 
     # ---- edge snapping ---------------------------------------------------
 
@@ -2178,11 +2219,13 @@ class MiniWindow(QWidget):
             if anim is not None:
                 anim.stop()
             self.setWindowOpacity(value)
+            self._reassert_passthrough_style()
             return
         anim.stop()
         anim.setStartValue(self.windowOpacity())
         anim.setEndValue(value)
         anim.start()
+        self._reassert_passthrough_style()
 
     def opacity_percent(self) -> int:
         """The opacity the window is currently aiming at, in percent.
@@ -2226,8 +2269,7 @@ class MiniWindow(QWidget):
     def _schedule_win_id_rebind(self) -> None:
         if getattr(self, "_really_quit", False) or self._win_id_rebind_pending:
             return
-        if getattr(self, "hotkeys", None) is None:
-            return
+        # 即便 hotkeys 为 None 也要排上：句柄重建后标题、防采集与穿透样式都要重挂。
         self._win_id_rebind_pending = True
         QTimer.singleShot(0, self._handle_win_id_change)
 
@@ -2246,11 +2288,55 @@ class MiniWindow(QWidget):
             return
         if win32.IS_WINDOWS:
             win32.set_window_text(hwnd, self.window_title())
+        self.apply_capture_protection()
+        self._reassert_passthrough_style()
         hotkeys = getattr(self, "hotkeys", None)
         if hotkeys is not None and hwnd != getattr(hotkeys, "_hwnd", None):
             self.reload_hotkeys()
 
     # ---- 鼠标移出隐身 ----------------------------------------------------
+
+    @contextlib.contextmanager
+    def suspend_auto_hide(self):
+        """Suspend automatic hiding while a modal dialog / file picker is open.
+
+        The counter is re-entrant and exception-safe. Entering immediately cancels a
+        pending leave-hide and restores the window if it already reached the hidden
+        opacity floor, so opening the picker never leaves an invisible owner behind.
+        """
+        self._modal_dialog_depth += 1
+        try:
+            self._cancel_leave_hide()
+            self._restore_opacity_if_hidden()
+            yield
+        finally:
+            self._modal_dialog_depth = max(0, self._modal_dialog_depth - 1)
+
+    def _is_auto_hide_suspended(self) -> bool:
+        """Whether mouse-leave / stealth auto-hide must wait right now.
+
+        Check the explicit guard first, then Qt's active modal widget (covers
+        QMessageBox/QColorDialog/QInputDialog and Qt-drawn file dialogs). A native
+        Windows file dialog is not a QWidget, so also ask Win32 whether an owned
+        visible window has a visible modal popup. Loss of foreground focus alone,
+        minimisation and a busy window are not modal signals.
+        """
+        if int(getattr(self, "_modal_dialog_depth", 0) or 0) > 0:
+            return True
+        try:
+            app = QApplication.instance()
+            if app is not None and app.activeModalWidget() is not None:
+                return True
+        except Exception:  # noqa: BLE001 - detection must never break event handling
+            pass
+        if not win32.IS_WINDOWS:
+            return False
+        try:
+            hwnds = [win32.hwnd_of(self)]
+            hwnds.extend(win32.hwnd_of(win) for win in self._stealth_owned_windows())
+            return bool(win32.has_owned_native_modal_dialog(hwnds))
+        except Exception:  # noqa: BLE001
+            return False
 
     def enterEvent(self, event) -> None:  # noqa: N802 - Qt override
         # 先撤销待执行的隐身：鼠标只是擦过边缘又回来了，这一拍之内不该闪。
@@ -2268,7 +2354,9 @@ class MiniWindow(QWidget):
 
     def _schedule_leave_hide(self) -> None:
         """鼠标刚离开：延迟一拍再隐身，给"划过边缘"留个反悔的机会。"""
-        if not self.settings.mouse_leave_hide:
+        if not self.settings.mouse_leave_hide or self._mouse_passthrough:
+            return
+        if self._is_auto_hide_suspended():
             return
         # 右键菜单开着时不计时：菜单是独立 popup，选菜单项时指针必然在主窗外。
         if self._context_menu_open:
@@ -2290,7 +2378,10 @@ class MiniWindow(QWidget):
         普通滑块用的，不是给隐身用的；而且这里必须用 setWindowOpacity 而不是改
         bg_color.alpha，因为要的是整窗消失（含文字），不是只透底色。
         """
-        if not self.settings.mouse_leave_hide or not self.isVisible():
+        if not self.settings.mouse_leave_hide or not self.isVisible() or self._mouse_passthrough:
+            return
+        if self._is_auto_hide_suspended():
+            # 对话框打开期间既不计时也不落透明度下限；退出守卫后恢复正常判定。
             return
         # 兜底守卫：即便定时器是在菜单弹出前启动的，到点时菜单若已打开也不许隐身。
         if self._context_menu_open:
@@ -2344,7 +2435,7 @@ class MiniWindow(QWidget):
         HWND, and the tray tooltip is the only hoverable surface left once the taskbar
         button is gone. All three have to agree or the disguise leaks.
         """
-        title = self.settings.disguise_title or "MiniReader"
+        title = self.window_title()
         self.setWindowTitle(title)
         if self.tray is not None:
             self.tray.set_title(title)
@@ -2352,7 +2443,333 @@ class MiniWindow(QWidget):
             win32.set_window_text(win32.hwnd_of(self), title)
 
     def window_title(self) -> str:
-        return self.settings.disguise_title or "MiniReader"
+        if self.settings.disguise_title:
+            return self.settings.disguise_title
+        kind = getattr(self, "_work_disguise_mode", DISGUISE_OFF)
+        return DISGUISE_WINDOW_TITLES.get(kind) or "MiniReader"
+
+    # ---- 摸鱼安全：防采集、鼠标穿透、工作伪装视图 --------------------------
+
+    def _sync_tray_extra_controls(self) -> None:
+        """同步托盘里新增的摸鱼开关；兼容没有这些方法的测试假托盘。"""
+        tray = self.tray
+        if tray is None:
+            return
+        calls = (
+            ("set_capture_protection_state", bool(self.settings.capture_protection)),
+            ("set_passthrough_state", bool(self._mouse_passthrough)),
+            ("set_work_disguise_state", self._work_disguise_mode),
+        )
+        for name, value in calls:
+            fn = getattr(tray, name, None)
+            if fn is not None:
+                try:
+                    fn(value)
+                except Exception:  # noqa: BLE001 - 托盘故障绝不拖垮主窗口状态
+                    pass
+
+    # -- 防截图 / 防投屏 ----------------------------------------------------
+
+    def apply_capture_protection(self, *, announce: bool = False) -> str:
+        """把 Settings.capture_protection 应用到当前 HWND，返回 Win32 层状态码。
+
+        偏好值本身始终保留：即使在 offscreen 或老系统上暂时返回 unsupported，
+        也不把用户勾选的开关抹掉（下次句柄重建或换到支持的桌面环境会自动生效）。
+        """
+        enabled = bool(self.settings.capture_protection)
+        result = win32.set_capture_protection(win32.hwnd_of(self), enabled)
+        self._capture_protection_state = result
+        if announce:
+            if not enabled:
+                pass
+            elif result == "excluded":
+                self.set_warning("防截图/防投屏已开启：截图和会议共享画面里看不到本窗口")
+            elif result == "black":
+                self.set_warning("当前系统不支持完全移除采集，已降级为截图黑框保护")
+            else:
+                self.set_warning("防截图/防投屏在当前窗口环境未生效（Windows 10 2004+ 效果最佳）")
+        self._sync_tray_extra_controls()
+        return result
+
+    def set_capture_protection(self, on: bool) -> None:
+        self.settings.capture_protection = bool(on)
+        self.settings.clamp()
+        self.settings.save(self._settings_path)
+        self.apply_capture_protection(announce=True)
+
+    def toggle_capture_protection(self) -> None:
+        self.set_capture_protection(not bool(self.settings.capture_protection))
+
+    # -- 鼠标穿透（点穿到下层窗口）------------------------------------------
+
+    def is_mouse_passthrough(self) -> bool:
+        return bool(self._mouse_passthrough)
+
+    def can_passthrough(self) -> bool:
+        """开启穿透前必须有至少一条不依赖鼠标点击本窗口的恢复路径。"""
+        return bool(
+            self._passthrough_hotkey_available
+            or self._boss_available
+            or self.tray is not None
+        )
+
+    def toggle_mouse_passthrough(self) -> None:
+        self._set_mouse_passthrough(not self._mouse_passthrough, announce=True)
+
+    def set_mouse_passthrough(self, on: bool) -> bool:
+        return self._set_mouse_passthrough(bool(on), announce=True)
+
+    def _set_mouse_passthrough(self, on: bool, *, announce: bool = True) -> bool:
+        on = bool(on)
+        if not on:
+            # 关闭方向永远把内部账本清零（即使 Win32 调用瞬时失败，也不会让用户
+            # 陷入“按关闭没反应”的死循环；win32 层会尽力清掉 WS_EX_TRANSPARENT）。
+            win32.set_mouse_passthrough(win32.hwnd_of(self), False)
+            self._mouse_passthrough = False
+            self._sync_tray_extra_controls()
+            return True
+
+        if not self.can_passthrough():
+            if announce:
+                self.set_warning("穿透热键、老板键和托盘都不可用，已阻止鼠标穿透（否则窗口点不回来）")
+            return False
+        # 穿透期间不做鼠标移出隐身（鼠标点穿到下层后窗口收不到 enter 恢复）；若此刻
+        # 正处于移出隐身的 1% 透明态，先恢复正常不透明度再交给下层鼠标。
+        self._cancel_leave_hide()
+        self._restore_opacity_if_hidden()
+        if not win32.set_mouse_passthrough(win32.hwnd_of(self), True):
+            self._mouse_passthrough = False
+            self._sync_tray_extra_controls()
+            if announce:
+                self.set_warning("鼠标穿透仅在 Windows 桌面窗口模式下可用")
+            return False
+        self._mouse_passthrough = True
+        self._sync_tray_extra_controls()
+        if announce:
+            chord = self.settings.hotkey_passthrough
+            tip = f"按 {format_hotkey(chord)} 恢复" if chord else "点托盘图标或按老板键恢复"
+            self.set_warning(f"鼠标穿透已开启：点击落到下层窗口；{tip}")
+        return True
+
+    def _reassert_passthrough_style(self) -> None:
+        """透明度变化或 HWND 重建后补一次样式（setWindowOpacity(100%) 会动 LAYERED）。"""
+        if self._mouse_passthrough:
+            win32.set_mouse_passthrough(win32.hwnd_of(self), True)
+
+    def _ensure_passthrough_safety(self) -> None:
+        if self._mouse_passthrough and not self.can_passthrough():
+            self._set_mouse_passthrough(False, announce=False)
+            self.set_warning("穿透热键、老板键和托盘均已不可用，已自动关闭鼠标穿透")
+
+    # -- 工作伪装视图（日志 / 代码）-----------------------------------------
+
+    def work_disguise_mode(self) -> str:
+        return self._work_disguise_mode
+
+    def _build_work_disguise_view(self) -> None:
+        """建覆盖在正文区上方的伪装文本层，**不动** _reader_stack 索引与 self.reader。
+
+        覆盖层只是一个独立的 QTextEdit：底层真正的 Reader 继续在原位排版当前章，
+        进度、书签、目录、翻章状态全都不受污染；关闭伪装时 hide() 即回到原阅读现场。
+        """
+        view = QTextEdit(self.body)
+        view.setObjectName("WorkDisguiseView")
+        view.setReadOnly(True)
+        view.setFrameShape(QFrame.NoFrame)
+        view.setWordWrapMode(QTextOption.WrapAtWordBoundaryOrAnywhere)
+        view.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        view.setVerticalScrollBarPolicy(Qt.ScrollBarAsNeeded)
+        view.setCursorWidth(0)
+        view.setTextInteractionFlags(Qt.TextSelectableByMouse)
+        view.setTabChangesFocus(True)
+        view.setGeometry(self._reader_stack.geometry())
+        view.setVisible(False)
+        self._disguise_view = view
+        self._sync_work_disguise_style()
+
+    def _sync_work_disguise_style(self) -> None:
+        view = getattr(self, "_disguise_view", None)
+        if view is None:
+            return
+        font = self._text_reader.font()
+        # 代码/日志的观感核心是等宽 ASCII（行号与时间戳对齐）+ 较小字号；中文由字体栈
+        # 自动回退到系统中文字体，不需要额外硬编码颜色。
+        if hasattr(font, "setFamilies"):
+            try:
+                font.setFamilies(["Consolas", font.family()])
+            except Exception:  # noqa: BLE001
+                pass
+        font.setPixelSize(max(12, min(18, int(int(self.settings.font_size) * 0.62))))
+        view.setFont(font)
+        view.setStyleSheet(
+            f"QTextEdit {{ background: transparent; border: none; color: {self.settings.fg};"
+            f" selection-background-color: {ACTIVE_EXTRAS['selection_bg']};"
+            f" selection-color: {self.settings.fg}; }}"
+        )
+        handle = ACTIVE_EXTRAS["scrollbar_handle"]
+        hover = ACTIVE_EXTRAS["scrollbar_handle_hover"]
+        view.verticalScrollBar().setStyleSheet(
+            f"QScrollBar:vertical {{ background: transparent; width: 6px; margin: 0; }}"
+            f"QScrollBar::handle:vertical {{ background: {handle}; border-radius: 3px; min-height: 24px; }}"
+            f"QScrollBar::handle:vertical:hover {{ background: {hover}; }}"
+            f"QScrollBar::add-line, QScrollBar::sub-line {{ height: 0; }}"
+            f"QScrollBar::add-page, QScrollBar::sub-page {{ background: transparent; }}"
+        )
+        view.document().setDocumentMargin(max(8, int(self.settings.margin) - 4))
+        self._apply_disguise_line_height()
+        alpha = self.settings.content_alpha if self.settings.translucent_bg else 255
+        self._apply_disguise_content_alpha(alpha)
+
+    def _apply_disguise_line_height(self) -> None:
+        view = getattr(self, "_disguise_view", None)
+        if view is None:
+            return
+        block_format = QTextBlockFormat()
+        block_format.setLineHeight(138, enum_value(PROPORTIONAL_HEIGHT))
+        block_format.setTextIndent(0.0)
+        cursor = view.textCursor()
+        cursor.select(QTextCursor.Document)
+        cursor.mergeBlockFormat(block_format)
+        cursor.clearSelection()
+        view.setTextCursor(cursor)
+
+    def _apply_disguise_content_alpha(self, alpha: int) -> None:
+        view = getattr(self, "_disguise_view", None)
+        if view is None:
+            return
+        alpha = max(0, min(int(alpha), 255))
+        if alpha >= 255:
+            if self._disguise_effect is not None:
+                view.setGraphicsEffect(None)
+                self._disguise_effect = None
+            return
+        if self._disguise_effect is None:
+            self._disguise_effect = QGraphicsOpacityEffect(view)
+            view.setGraphicsEffect(self._disguise_effect)
+        self._disguise_effect.setOpacity(alpha / 255.0)
+
+    def _work_disguise_wrap_columns(self) -> int:
+        """按当前正文区宽度与字体实测像素算出 code 注释正文的折行列数。"""
+        view = getattr(self, "_disguise_view", None)
+        if view is None:
+            return 36
+        metrics = view.fontMetrics()
+        advance = getattr(metrics, "horizontalAdvance", None)
+        ascii_w = float(advance("0")) if advance is not None else float(metrics.width("0"))
+        cjk_w = float(advance("国")) if advance is not None else float(metrics.width("国"))
+        margin = max(8, int(self.settings.margin) - 4)
+        avail = max(80, int(self._reader_stack.width()) - 2 * margin - 28)
+        # 行号 "1234  "（6 列）+ 缩进注释 "        # "（10 列）共 16 个 ASCII 字符。
+        body_px = avail - int(16 * ascii_w) - 6
+        return max(12, int(body_px / max(1.0, cjk_w) * 2))
+
+    def toggle_work_disguise(self) -> None:
+        self.set_work_disguise(next_disguise_kind(self._work_disguise_mode))
+
+    def set_work_disguise(self, kind: str) -> bool:
+        if kind not in DISGUISE_KINDS:
+            kind = DISGUISE_OFF
+        old_kind = self._work_disguise_mode
+        if kind == DISGUISE_OFF:
+            ratio = self._disguise_scroll_ratio() if old_kind != DISGUISE_OFF else None
+            self._work_disguise_mode = DISGUISE_OFF
+            view = getattr(self, "_disguise_view", None)
+            if view is not None:
+                view.setVisible(False)
+            # 用户在伪装层里翻看的位置按比例带回来，切回正常视图不至于还在原地。
+            if ratio is not None and self.book is not None and self.book.kind != KIND_COMIC:
+                bar = self.reader.scrollbar()
+                if bar is not None and bar.maximum() > 0:
+                    bar.setValue(int(round(ratio * bar.maximum())))
+            self.apply_disguise()
+            self._sync_title_bar_for_disguise()
+            self._sync_tray_extra_controls()
+            return True
+
+        if self.book is not None and self.book.kind == KIND_COMIC:
+            self.set_warning("工作伪装视图目前只支持文字书籍，漫画请用普通视图")
+            return False
+
+        # 计算切换前的相对阅读位置：首次开启用底层阅读器位置，切换皮肤用伪装层位置。
+        ratio = self._disguise_scroll_ratio() if old_kind != DISGUISE_OFF else self._reader_scroll_ratio()
+        self._work_disguise_mode = kind
+        self._sync_work_disguise_style()
+        view = self._disguise_view
+        view.setGeometry(self._reader_stack.geometry())
+        self._render_work_disguise(preserve_ratio=ratio)
+        view.setVisible(True)
+        view.raise_()
+        self.apply_disguise()
+        self._sync_title_bar_for_disguise()
+        self._sync_tray_extra_controls()
+        label = {DISGUISE_LOG: "服务日志", DISGUISE_CODE: "代码注释"}.get(kind, kind)
+        self.set_warning(f"工作伪装视图：{label}（Ctrl+Shift+D 切换，托盘菜单可关）")
+        return True
+
+    def _disguise_scroll_ratio(self) -> float | None:
+        view = getattr(self, "_disguise_view", None)
+        if view is None:
+            return None
+        bar = view.verticalScrollBar()
+        return (float(bar.value()) / float(bar.maximum())) if bar.maximum() > 0 else 0.0
+
+    def _reader_scroll_ratio(self) -> float:
+        if self.book is None or self.book.kind == KIND_COMIC:
+            return 0.0
+        bar = self.reader.scrollbar()
+        if bar is None or bar.maximum() <= 0:
+            return 0.0
+        return max(0.0, min(1.0, float(bar.value()) / float(bar.maximum())))
+
+    def _render_work_disguise(
+        self,
+        *,
+        preserve_ratio: float | None = None,
+        at_end: bool = False,
+    ) -> None:
+        kind = self._work_disguise_mode
+        view = getattr(self, "_disguise_view", None)
+        if view is None or kind == DISGUISE_OFF:
+            return
+        text = ""
+        if self.book is not None and self.book.kind != KIND_COMIC:
+            try:
+                text = self.book.chapter_body(self.chapter_index)
+            except Exception:  # noqa: BLE001
+                text = ""
+        view.setPlainText(
+            format_work_disguise(
+                text,
+                kind,
+                seed=self.chapter_index + 1,
+                width=self._work_disguise_wrap_columns(),
+            )
+        )
+        # setPlainText 会重置 block format，行距必须在它之后重挂。
+        self._apply_disguise_line_height()
+        bar = view.verticalScrollBar()
+        if preserve_ratio is not None:
+            ratio = max(0.0, min(1.0, float(preserve_ratio)))
+            bar.setValue(int(round(ratio * bar.maximum())))
+        elif at_end:
+            bar.setValue(bar.maximum())
+        else:
+            bar.setValue(0)
+        view.setGeometry(self._reader_stack.geometry())
+        view.raise_()
+        self._sync_title_bar_for_disguise()
+
+    def _sync_title_bar_for_disguise(self) -> None:
+        kind = self._work_disguise_mode
+        if kind != DISGUISE_OFF:
+            self.title_label.setText(DISGUISE_TITLE_LABELS.get(kind, "server.log"))
+            self.title_label.setToolTip(self.window_title())
+            self.status_label.setText(DISGUISE_STATUS_TEXT.get(kind, ""))
+            return
+        if self.book is not None:
+            self.title_label.setText(self.book.title)
+            self.title_label.setToolTip(f"{self.book.title}\n{self.book.describe()}")
+        self._update_status()
 
     # ---- settings --------------------------------------------------------
 
@@ -2477,6 +2894,12 @@ class MiniWindow(QWidget):
         self.reload_hotkeys()
         self._sync_leave_hide_button()
         self.refresh_opacity()
+        self.apply_capture_protection()
+        self._reassert_passthrough_style()
+        self._ensure_passthrough_safety()
+        self._sync_work_disguise_style()
+        self._render_work_disguise(preserve_ratio=self._disguise_scroll_ratio())
+        self._sync_tray_extra_controls()
 
     def apply_comic_settings(self) -> None:
         """Push the comic-side settings into the comic reader.
@@ -2538,6 +2961,7 @@ class MiniWindow(QWidget):
             self.tray.shutdown()
             self.tray = None
             self.update_boss_capability()
+            self._ensure_passthrough_safety()
 
     def reload_hotkeys(self) -> None:
         """Re-register every bound chord from the current settings."""
@@ -2572,7 +2996,16 @@ class MiniWindow(QWidget):
         tray.settingsRequested.connect(self.open_settings)
         tray.quitRequested.connect(self.quit_app)
         tray.opacityRequested.connect(self.set_opacity_percent)
+        for signal_name, slot in (
+            ("captureProtectionRequested", self.toggle_capture_protection),
+            ("passthroughRequested", self.toggle_mouse_passthrough),
+            ("workDisguiseRequested", self.set_work_disguise),
+        ):
+            sig = getattr(tray, signal_name, None)
+            if sig is not None:
+                sig.connect(slot)
         tray.set_hidden_state(self.boss_hidden)
+        self._sync_tray_extra_controls()
         tray.set_opacity(self.settings.opacity)
         tray.set_title(self.window_title())
         # 托盘换得比模式晚到（设置里刚打开托盘）：新图标必须立刻带上当前的红点/提示。
@@ -2600,9 +3033,10 @@ class MiniWindow(QWidget):
     # ---- books -----------------------------------------------------------
 
     def open_dialog(self) -> None:
-        path, _ = QFileDialog.getOpenFileName(
-            self, "打开文件", os.path.expanduser("~"), dialog_filters()
-        )
+        with self.suspend_auto_hide():
+            path, _ = QFileDialog.getOpenFileName(
+                self, "打开文件", os.path.expanduser("~"), dialog_filters()
+            )
         if path:
             self.load_path(path)
 
@@ -2775,7 +3209,8 @@ class MiniWindow(QWidget):
         was_open = self._dialog_open
         self._dialog_open = True
         try:
-            accepted = exec_dialog(dialog)
+            with self.suspend_auto_hide():
+                accepted = exec_dialog(dialog)
         finally:
             self._dialog_open = was_open
         choice = dialog.choice() if accepted else None
@@ -2809,6 +3244,7 @@ class MiniWindow(QWidget):
         self.show_chapter(offset=offset or 0)
         self.title_label.setText(book.title)
         self.title_label.setToolTip(f"{book.title}\n{book.describe()}")
+        self._sync_title_bar_for_disguise()
         confident = bool(getattr(book, "confident", True))
         self.set_warning("编码可能不准，可在设置里手动指定" if not confident else "")
         if getattr(book, "is_local", True):
@@ -2832,6 +3268,8 @@ class MiniWindow(QWidget):
             self.reader.stop()
             self._reader_stack.setCurrentIndex(index)
         self.reader = self._reader_stack.widget(index)
+        if index == 1 and self._work_disguise_mode != DISGUISE_OFF:
+            self.set_work_disguise(DISGUISE_OFF)
         # 自动滚动器只认构造时注入的那根滚动条，换 Reader 不会让它改换目标。从"开着
         # 自动滚动的小说"切到漫画时必须显式停掉：否则它会继续在隐藏的正文上滚到底，
         # 然后 `_on_autoscroll_end` 把漫画一页页翻下去——用户什么都没按，页码自己在走。
@@ -2978,6 +3416,7 @@ class MiniWindow(QWidget):
             char_offset=char_offset,
         )
         self._update_status()
+        self._render_work_disguise(at_end=at_end)
 
     def step_chapter(self, delta: int) -> None:
         """Move one position: a chapter for text, a page for modes A/B, a spread for C.
@@ -3165,6 +3604,7 @@ class MiniWindow(QWidget):
             self.show_chapter(char_offset=anchor)
         self.title_label.setText(reloaded.title)
         self.title_label.setToolTip(f"{reloaded.title}\n{reloaded.describe()}")
+        self._sync_title_bar_for_disguise()
         self.set_warning("编码可能不准，可在设置里手动指定" if not reloaded.confident else "")
         self.library.record(reloaded.to_record())
         self.library.save()
@@ -3432,6 +3872,8 @@ class MiniWindow(QWidget):
         # 实测 320px 宽的窗口里，底栏那一格警告只剩 9px（左右两个翻页胶囊 + 目录/
         # 设置按钮先分完了宽度），一行字被省略成「打」一个字。而"打不开"恰恰是用户
         # 最需要读懂的一句话——书坏掉时正文区本来就是空的，那里有整整一屏可以说话。
+        if getattr(self, "_disguise_view", None) is not None and self._work_disguise_mode != DISGUISE_OFF:
+            self.set_work_disguise(DISGUISE_OFF)
         if self.book is not None and self.book.kind == KIND_COMIC:
             self.reader.show_book(None)
         elif failure:
@@ -3563,6 +4005,9 @@ class MiniWindow(QWidget):
             self._stealth_available = bool(
                 results.get("stealth_mode_key", (False, "未绑定"))[0]
             )
+            self._passthrough_hotkey_available = bool(
+                results.get("hotkey_passthrough", (False, "未绑定"))[0]
+            )
             if ok:
                 self.hint_label.setText(f"{format_hotkey(self._boss_spec)} 隐身")
                 self.hint_label.setToolTip("按这个组合键把窗口整个藏起来，再按一次回来")
@@ -3572,6 +4017,7 @@ class MiniWindow(QWidget):
             else:
                 self.hint_label.setText("老板键不可用")
                 self.hint_label.setToolTip(f"{message}；不会隐藏，免得窗口找不回来")
+            self._ensure_passthrough_safety()
             return
         if self._boss_available:
             self.hint_label.setText(f"{format_hotkey(self._boss_spec)} 隐身")
@@ -3582,6 +4028,7 @@ class MiniWindow(QWidget):
         else:
             self.hint_label.setText("老板键不可用")
             self.hint_label.setToolTip("全局热键注册失败，老板键已停用（免得窗口找不回来）")
+        self._ensure_passthrough_safety()
 
     # ---- tray presentation ----------------------------------------------
 
@@ -3625,11 +4072,33 @@ class MiniWindow(QWidget):
             windows.append(child)
         return windows
 
+    @staticmethod
+    def _window_hit_rect(win: QWidget) -> QRect:
+        """Return the logical-pixel union of a window's frame and client rectangles.
+
+        The frame includes the native title bar and close/maximise buttons; the
+        client rectangle covers content and keeps working if a platform reports no
+        frame. Only valid rectangles are merged. Both inputs are already in Qt's
+        logical coordinate space, so no DPR multiplication is applied here.
+        """
+        rect = QRect()
+        for candidate in (
+            lambda: QRect(win.frameGeometry()),
+            lambda: QRect(win.geometry()),
+        ):
+            try:
+                part = candidate()
+            except Exception:  # noqa: BLE001 - a destroyed/incomplete window
+                continue
+            if part.isValid():
+                rect = QRect(part) if not rect.isValid() else rect.united(part)
+        return rect
+
     def _stealth_visible_or_saved_rects(self) -> list[QRect]:
         """Return active rects of self + open or stealth-hidden owned windows."""
         rects: list[QRect] = []
         if self._stealth_awake and self.isVisible():
-            live = QRect(self.geometry())
+            live = self._window_hit_rect(self)
             if live.isValid():
                 rects.append(live)
         if not rects and self._stealth_rect.isValid():
@@ -3640,7 +4109,7 @@ class MiniWindow(QWidget):
             seen_ids.add(id(win))
             try:
                 if win.isVisible() or (self._stealth_awake and getattr(win, "_hidden_by_host", False)):
-                    geom = QRect(win.geometry())
+                    geom = self._window_hit_rect(win)
                     if geom.isValid():
                         rects.append(geom)
                         continue
@@ -3659,7 +4128,7 @@ class MiniWindow(QWidget):
                     stale.append(key)
                     continue
                 if win.isVisible():
-                    geom = QRect(win.geometry())
+                    geom = self._window_hit_rect(win)
                     if geom.isValid():
                         rects.append(geom)
                         continue
@@ -3674,8 +4143,9 @@ class MiniWindow(QWidget):
 
     def _hide_stealth_windows(self) -> None:
         """Snapshot self + owned window rects and hide them together for stealth."""
-        if self.isVisible() and self.geometry().isValid():
-            self._stealth_rect = QRect(self.geometry())
+        live = self._window_hit_rect(self) if self.isVisible() else QRect()
+        if live.isValid():
+            self._stealth_rect = live
         captured: dict[int, tuple[QWidget, QRect]] = {}
         for win in self._stealth_owned_windows():
             try:
@@ -3684,7 +4154,7 @@ class MiniWindow(QWidget):
                 visible = win.isVisible()
                 hidden_by_host = bool(getattr(win, "_hidden_by_host", False))
                 if visible or (self._stealth_awake and hidden_by_host):
-                    geom = QRect(win.geometry())
+                    geom = self._window_hit_rect(win)
                     captured[id(win)] = (win, geom if geom.isValid() else QRect())
             except RuntimeError:
                 continue
@@ -3693,7 +4163,7 @@ class MiniWindow(QWidget):
                 if getattr(win, "_closed", False):
                     continue
                 if id(win) not in captured:
-                    geom = QRect(win.geometry())
+                    geom = self._window_hit_rect(win)
                     captured[id(win)] = (win, geom if geom.isValid() else QRect())
             except RuntimeError:
                 continue
@@ -3766,6 +4236,7 @@ class MiniWindow(QWidget):
         merely faded out by the mouse leaving both end up visible at the user's own
         opacity.
         """
+        self._set_mouse_passthrough(False, announce=False)
         self._cancel_leave_hide()
         self._restore_opacity_if_hidden()
         # 隐私模式被别的路径叫醒（托盘"显示窗口"、第二个实例、双击任务栏）：模式
@@ -3822,6 +4293,8 @@ class MiniWindow(QWidget):
             self.set_warning("热键和托盘都不可用，已阻止隐藏（否则窗口找不回来）")
 
     def hide_to_boss(self) -> None:
+        # 藏窗前先退出鼠标穿透：下次显示回来必须能正常点得到。
+        self._set_mouse_passthrough(False, announce=False)
         # 托盘"隐藏窗口"走的是这条路径。目标状态是"藏起来"，所以隐私模式静默退出而
         # 不是走 _leave_stealth_mode()——那会把窗口 show() 出来。
         self._hide_boss_children()
@@ -3900,9 +4373,10 @@ class MiniWindow(QWidget):
         # 在窗口下次出现时留下一个 1% 的脏底。
         self._cancel_leave_hide()
         self._opacity_before_hide = None
+        self._set_mouse_passthrough(False, announce=False)
         # 矩形必须在 hide() 之前取：这是"用户进入时看到的窗口"的位置，也正是鼠标
         # 该被判定在里面的那块地方。
-        self._stealth_rect = QRect(self.geometry())
+        self._stealth_rect = self._window_hit_rect(self)
         self._wake_codes = _wake_key_codes(self.settings.stealth_wake_key)
         # 冷却：进模式的这一下 Ctrl+Shift 还按着（用户刚按完 Ctrl+Shift+L）。此刻若就
         # 允许"按住即显现"，第一次轮询会让窗口在同一个按键序列里弹回来，隐私模式等于
@@ -4018,7 +4492,11 @@ class MiniWindow(QWidget):
                 self._stealth_awake = True
                 self._restore_stealth_children()
             return
-        if self._stealth_awake and not inside:
+        if (
+            self._stealth_awake
+            and not inside
+            and not self._is_auto_hide_suspended()
+        ):
             self._hide_stealth_windows()
             self._stealth_awake = False
 

@@ -32,6 +32,7 @@ class TestConstants(unittest.TestCase):
 
     def test_style_and_flag_values(self) -> None:
         self.assertEqual(win32.GWL_EXSTYLE, -20)
+        self.assertEqual(win32.GW_OWNER, 4)
         self.assertEqual(win32.WS_EX_LAYERED, 0x00080000)
         self.assertEqual(win32.WS_EX_TOOLWINDOW, 0x00000080)
         self.assertEqual(win32.WS_EX_APPWINDOW, 0x00040000)
@@ -96,6 +97,12 @@ class TestNeverRaises(unittest.TestCase):
                 self.assertTrue(area is None or len(area) == 4)
                 logical = win32.logical_work_area(bad, 1.0)
                 self.assertTrue(logical is None or len(logical) == 4)
+                self.assertIs(win32.has_owned_native_modal_dialog([bad]), False)
+
+    def test_hostile_collections_do_not_raise(self) -> None:
+        for bad in (None, 42, "abc", object(), [None, 0, 2 ** 40]):
+            with self.subTest(owners=bad):
+                self.assertIs(win32.has_owned_native_modal_dialog(bad), False)
 
     def test_hostile_text_does_not_raise(self) -> None:
         widget = QWidget()
@@ -117,6 +124,143 @@ class TestNeverRaises(unittest.TestCase):
             ratio = win32.device_pixel_ratio(0, fallback)
             self.assertIsInstance(ratio, float)
             self.assertGreater(ratio, 0.0)
+
+
+class _FakeUser32:
+    """Minimal Win32 window graph: enabled/visible flags, popups and GW_OWNER."""
+
+    def __init__(
+        self,
+        *,
+        windows: set[int],
+        visible: set[int],
+        enabled: set[int],
+        popups: dict[int, int],
+        owners: dict[int, int],
+        explode_in: str | None = None,
+    ) -> None:
+        self.windows = windows
+        self.visible = visible
+        self.enabled = enabled
+        self.popups = popups
+        self.owners = owners
+        self.explode_in = explode_in
+
+    @staticmethod
+    def _num(handle) -> int:
+        value = getattr(handle, "value", handle)
+        return int(value or 0)
+
+    def _maybe_explode(self, method: str) -> None:
+        if self.explode_in == method:
+            raise OSError("fake Win32 failure")
+
+    def IsWindow(self, handle) -> bool:
+        self._maybe_explode("IsWindow")
+        return self._num(handle) in self.windows
+
+    def IsWindowVisible(self, handle) -> bool:
+        self._maybe_explode("IsWindowVisible")
+        return self._num(handle) in self.visible
+
+    def IsWindowEnabled(self, handle) -> bool:
+        self._maybe_explode("IsWindowEnabled")
+        return self._num(handle) in self.enabled
+
+    def GetLastActivePopup(self, handle) -> int:
+        self._maybe_explode("GetLastActivePopup")
+        return self.popups.get(self._num(handle), 0)
+
+    def GetWindow(self, handle, command: int) -> int:
+        self._maybe_explode("GetWindow")
+        if command != win32.GW_OWNER:
+            raise AssertionError("owner walk must use GW_OWNER")
+        return self.owners.get(self._num(handle), 0)
+
+
+class TestOwnedNativeModal(unittest.TestCase):
+    """A visible Qt-disabled owner plus its owned visible popup means modal UI is up."""
+
+    def setUp(self) -> None:
+        self._saved_user32 = win32._user32
+        self._saved_is_windows = win32.IS_WINDOWS
+
+    def tearDown(self) -> None:
+        win32._user32 = self._saved_user32
+        win32.IS_WINDOWS = self._saved_is_windows
+
+    def _check(self, fake: _FakeUser32 | None, owners=(100,), *, is_windows: bool = True) -> bool:
+        win32._user32 = fake
+        win32.IS_WINDOWS = is_windows
+        return win32.has_owned_native_modal_dialog(owners)
+
+    @staticmethod
+    def _graph(**overrides) -> _FakeUser32:
+        values = {
+            "windows": {100, 200},
+            "visible": {100, 200},
+            "enabled": {200},  # owner 100 disabled, popup 200 enabled
+            "popups": {100: 200},
+            "owners": {200: 100},
+        }
+        values.update(overrides)
+        return _FakeUser32(**values)
+
+    def test_disabled_owner_with_direct_owned_visible_popup(self) -> None:
+        self.assertTrue(self._check(self._graph()))
+
+    def test_popup_can_be_a_grandchild_through_owner_chain(self) -> None:
+        fake = self._graph(
+            windows={100, 200, 300},
+            visible={100, 200, 300},
+            enabled={200, 300},
+            popups={100: 300},
+            owners={300: 200, 200: 100},
+        )
+        self.assertTrue(self._check(fake))
+
+    def test_enabled_owner_is_not_a_modal_signal(self) -> None:
+        self.assertFalse(self._check(self._graph(enabled={100, 200})))
+
+    def test_popup_equal_to_owner_is_not_a_dialog(self) -> None:
+        self.assertFalse(self._check(self._graph(popups={100: 100})))
+
+    def test_hidden_or_missing_popup_is_not_a_modal_signal(self) -> None:
+        self.assertFalse(self._check(self._graph(visible={100})))
+        self.assertFalse(self._check(self._graph(popups={})))
+        self.assertFalse(self._check(self._graph(popups={100: 999})))
+
+    def test_unrelated_popup_is_not_owned_by_the_host(self) -> None:
+        self.assertFalse(self._check(self._graph(owners={})))
+
+    def test_ownership_cycle_that_never_reaches_host_terminates_false(self) -> None:
+        fake = self._graph(
+            windows={100, 200, 300, 400},
+            visible={100, 200, 300, 400},
+            enabled={200, 300, 400},
+            popups={100: 200},
+            owners={200: 300, 300: 400, 400: 300},
+        )
+        self.assertFalse(self._check(fake))
+
+    def test_any_host_window_in_owner_set_counts_as_related(self) -> None:
+        fake = self._graph(owners={200: 400})
+        self.assertTrue(self._check(fake, owners=(100, 400)))
+
+    def test_non_windows_or_missing_user32_returns_false(self) -> None:
+        self.assertFalse(self._check(self._graph(), is_windows=False))
+        self.assertFalse(self._check(None, is_windows=True))
+
+    def test_failures_inside_win32_are_swallowed(self) -> None:
+        for method in (
+            "IsWindow",
+            "IsWindowVisible",
+            "IsWindowEnabled",
+            "GetLastActivePopup",
+            "GetWindow",
+        ):
+            with self.subTest(method=method):
+                self.assertFalse(self._check(self._graph(explode_in=method)))
 
 
 class TestOnARealDesktop(unittest.TestCase):

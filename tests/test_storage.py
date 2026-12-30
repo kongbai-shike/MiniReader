@@ -497,8 +497,10 @@ class TestHotkeyFields(SandboxedAppData):
         self.assertEqual(settings.hotkeys(), {})
 
     def test_the_hotkey_names_are_the_field_names(self) -> None:
-        settings = Settings(hotkey_next="Ctrl+Right", hotkey_prev="Ctrl+Left",
-                            hotkey_opacity_up="Ctrl+Alt+Up", hotkey_opacity_down="Ctrl+Alt+Down")
+        settings = Settings(**{
+            name: f"Ctrl+Alt+F{index}"
+            for index, (name, _field, _label) in enumerate(HOTKEY_FIELDS)
+        })
         self.assertEqual(set(settings.hotkeys()), {name for name, _, _ in HOTKEY_FIELDS})
 
     def test_every_hotkey_field_has_a_label_for_the_dialog(self) -> None:
