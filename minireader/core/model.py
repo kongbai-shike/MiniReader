@@ -19,9 +19,28 @@ from .book_base import BookBase
 from .chapters import Chapter, SplitResult, is_ghost_pair, split_chapters_auto
 from .encoding import DecodeError, Decoded, decode_txt
 from .formats import DOCX_EXTS, FB2_EXTS, HTML_EXTS
+from .txt_window import (
+    WindowUnavailable,
+    build_window_index,
+    detect_window_encoding,
+)
 
 # A 200 MB "novel" is a mis-click, and reading it into one str would cost ~400 MB.
 MAX_BYTES = 200 * 1024 * 1024
+
+# Local TXT books use a chapter window around the chapter being read.  These
+# values are a stable contract for the UI/tests as well as for this model.
+TXT_WINDOW_BACK = 5
+TXT_WINDOW_AHEAD = 15
+TXT_WINDOW_MIN_BYTES = 512 * 1024
+# Pathological chapters must not turn a nominal 21-chapter window into hundreds
+# of megabytes.  The current chapter is retained even if it alone exceeds this.
+TXT_WINDOW_MAX_CHARS = 8 * 1024 * 1024
+
+# Passed by the windowed TXT constructor instead of materialising the decoded
+# book.  The ``text`` dataclass field stays in place for compatibility (and is a
+# lazy property after the class body), but its cache starts empty.
+_UNLOADED_TEXT = object()
 
 
 class BookError(Exception):
@@ -102,7 +121,7 @@ class Book(BookBase):
     encoding: str
     encoding_label: str
     confident: bool
-    text: str
+    text: str = field(repr=False, compare=False)
     chapters: list[Chapter]
     rule_id: str | None
     added_at: float = field(default_factory=time.time)
@@ -165,7 +184,12 @@ class Book(BookBase):
         )
 
     @classmethod
-    def from_path(cls, path: str | os.PathLike[str], force_encoding: str | None = None) -> "Book":
+    def from_path(
+        cls,
+        path: str | os.PathLike[str],
+        force_encoding: str | None = None,
+        window_min_bytes: int | None = None,
+    ) -> "Book":
         p = Path(path)
         try:
             stat = p.stat()
@@ -188,6 +212,27 @@ class Book(BookBase):
             return cls._from_docx(p, stat)
         if suffix in HTML_EXTS:
             return cls._from_html(p, stat)
+        threshold = (
+            TXT_WINDOW_MIN_BYTES if window_min_bytes is None else window_min_bytes
+        )
+        if stat.st_size >= max(0, int(threshold)):
+            try:
+                window_encoding = detect_window_encoding(
+                    str(p), stat.st_size, force=force_encoding
+                )
+                if window_encoding is not None:
+                    try:
+                        index = build_window_index(
+                            str(p), stat.st_size, window_encoding
+                        )
+                    except WindowUnavailable:
+                        index = None
+                    if index is not None:
+                        return cls._from_window(p, stat, index)
+            except DecodeError as exc:
+                raise BookError(str(exc)) from exc
+            except OSError as exc:
+                raise BookError(f"读取失败：{exc.strerror or exc}") from exc
         try:
             data = p.read_bytes()
         except OSError as exc:
@@ -196,6 +241,30 @@ class Book(BookBase):
             return cls.from_bytes(data, str(p), force_encoding=force_encoding)
         except DecodeError as exc:
             raise BookError(str(exc)) from exc
+
+    @classmethod
+    def _from_window(cls, p: Path, stat: os.stat_result, index) -> "Book":
+        """Construct a TXT book backed by chapter byte ranges, not a full string."""
+        name = os.path.basename(str(p)) or "novel.txt"
+        title = name[:-4] if name.lower().endswith(".txt") else name
+        book = cls(
+            id=book_id(p),
+            title=title or "未命名",
+            path=os.path.abspath(str(p)),
+            size=stat.st_size,
+            mtime=stat.st_mtime,
+            encoding=index.encoding,
+            encoding_label=index.label,
+            confident=index.confident,
+            text=_UNLOADED_TEXT,
+            chapters=index.chapters,
+            rule_id=index.rule_id,
+            notes=list(index.notes),
+        )
+        book._window_index = index
+        book._chapter_cache = {}
+        book._window_center = None
+        return book
 
     @classmethod
     def _from_epub(cls, p: Path, stat: os.stat_result) -> "Book":
@@ -426,6 +495,85 @@ class Book(BookBase):
     def chapter_count(self) -> int:
         return len(self.chapters)
 
+    @property
+    def total_chars(self) -> int:
+        """Normalised character count without forcing a lazy TXT to decode."""
+        index = self.__dict__.get("_window_index")
+        if index is not None:
+            return index.total_chars
+        return len(self.__dict__.get("_text_cache") or "")
+
+    @property
+    def is_windowed(self) -> bool:
+        """Whether this TXT is read through the lazy sliding-window path."""
+        return self.__dict__.get("_window_index") is not None
+
+    @property
+    def window_cached_indices(self) -> tuple[int, ...]:
+        """Read-only sorted view of cached chapter indices, for tests/debugging."""
+        cache = self.__dict__.get("_chapter_cache")
+        return tuple(sorted(cache)) if cache else ()
+
+    @property
+    def window_center(self) -> int | None:
+        return self.__dict__.get("_window_center")
+
+    def clear_window_cache(self) -> None:
+        """Drop cached chapter texts when closing/switching away from a book."""
+        cache = self.__dict__.get("_chapter_cache")
+        if cache is not None:
+            cache.clear()
+        if "_window_center" in self.__dict__:
+            self.__dict__["_window_center"] = None
+
+    release_window_cache = clear_window_cache
+
+    def _window_range(self, index: int) -> tuple[int, int]:
+        count = len(self.chapters)
+        return (
+            max(0, index - TXT_WINDOW_BACK),
+            min(count - 1, index + TXT_WINDOW_AHEAD),
+        )
+
+    def _ensure_window(self, index: int) -> None:
+        """Prefetch the window around *index* and evict everything outside it."""
+        window_index = self.__dict__.get("_window_index")
+        if window_index is None or not (0 <= index < len(self.chapters)):
+            return
+        cache = self.__dict__.setdefault("_chapter_cache", {})
+        start, end = self._window_range(index)
+        chars = [
+            self.chapters[i].end - self.chapters[i].start
+            for i in range(len(self.chapters))
+        ]
+
+        # Decide membership before decoding: the current chapter is mandatory,
+        # and other in-window chapters are added nearest-first until the safety
+        # budget would be exceeded.  For normal novels all 21 are selected.
+        selected = {index}
+        used = chars[index]
+        for pos in sorted(
+            (i for i in range(start, end + 1) if i != index),
+            key=lambda i: (abs(i - index), i),
+        ):
+            if used + chars[pos] <= TXT_WINDOW_MAX_CHARS:
+                selected.add(pos)
+                used += chars[pos]
+
+        for key in list(cache):
+            if key not in selected:
+                del cache[key]
+        self.__dict__["_window_center"] = index
+
+        missing = sorted(selected.difference(cache))
+        if missing:
+            decoded = window_index.read_chapters(missing)
+            cache.update(decoded)
+
+    def set_window_center(self, index: int) -> None:
+        """Move the sliding window to *index* without constructing a body string."""
+        self._ensure_window(index)
+
     def chapter(self, index: int) -> Chapter | None:
         if 0 <= index < len(self.chapters):
             return self.chapters[index]
@@ -444,7 +592,27 @@ class Book(BookBase):
         ch = self.chapter(index)
         if ch is None:
             return ""
-        raw = self.text[ch.start : ch.end]
+        window_index = self.__dict__.get("_window_index")
+        if window_index is not None:
+            cache = self.__dict__.setdefault("_chapter_cache", {})
+            try:
+                self._ensure_window(index)
+                raw = cache.get(index)
+            except OSError:
+                # A file removed after opening must not crash the reader; a
+                # previously cached chapter can still be shown, but nothing new
+                # is fabricated from stale offsets.
+                raw = cache.get(index)
+                if raw is None:
+                    return ""
+            except WindowUnavailable:
+                # Should not occur for an index built from this same file.  The
+                # full decode is the last-resort way to preserve old behaviour.
+                raw = window_index.read_all_text()[ch.start : ch.end]
+            if raw is None:
+                return ""
+        else:
+            raw = self.text[ch.start : ch.end]
         lines = raw.split("\n")
         first = (lines[0] if lines else "").strip()
         base = 1 if (ch.title and first == ch.title) else 0
@@ -480,7 +648,7 @@ class Book(BookBase):
 
     def describe(self) -> str:
         """One line for the status bar. The author is only worth showing if there is one."""
-        head = f"{self.encoding_label} · {human_size(self.size)} · {len(self.text)} 字 · {self.chapter_count} 章"
+        head = f"{self.encoding_label} · {human_size(self.size)} · {self.total_chars} 字 · {self.chapter_count} 章"
         if self.author:
             return f"{self.author} · {head}"
         return head
@@ -502,6 +670,30 @@ class Book(BookBase):
         if self.author:
             record["author"] = self.author
         return record
+
+
+def _get_book_text(book: "Book") -> str:
+    cache = book.__dict__.get("_text_cache")
+    if cache is not None:
+        return cache
+    index = book.__dict__.get("_window_index")
+    if index is not None:
+        return index.read_all_text()
+    return ""
+
+
+def _set_book_text(book: "Book", value) -> None:
+    if value is _UNLOADED_TEXT:
+        book.__dict__["_text_cache"] = None
+    else:
+        book.__dict__["_text_cache"] = value
+
+
+# Keep ``text`` in dataclasses.fields(Book) for callers that introspect the old
+# shape, but turn reads into an explicit whole-book decode for windowed TXT.
+# ``@dataclass`` generated __init__ assigns through the setter at runtime, and
+# repr/eq skip the field so merely logging a Book cannot materialise the book.
+Book.text = property(_get_book_text, _set_book_text)
 
 
 def _mtime_of(path: str) -> float:

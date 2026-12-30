@@ -422,7 +422,7 @@ def main(argv: list[str] | None = None, *, app=None, on_ready=None) -> int:
             book = window.book
             print(
                 f"[smoke] 已打开={os.path.basename(book.path)} 章节={book.chapter_count} "
-                f"当前={window.chapter_index + 1} 编码={book.encoding_label} 字数={len(book.text)}"
+                f"当前={window.chapter_index + 1} 编码={book.encoding_label} 字数={book.total_chars}"
             )
             print(f"[smoke] 正文字号行高={settings.font_size}px/{settings.line_height}% 滚动范围={window.reader.max_offset()}px")
         else:
