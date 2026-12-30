@@ -591,7 +591,8 @@ class PdfSettingsTestCase(unittest.TestCase):
         settings = Settings()
         self.assertEqual(settings.comic_default_mode, "single")
         self.assertEqual(settings.comic_default_zoom, "width")
-        self.assertEqual(settings.comic_cache_mb, 256)
+        self.assertEqual(settings.comic_cache_mb, 60)
+        self.assertEqual(settings.comic_preload, 2)
         self.assertEqual(settings.comic_binding, "rtl")
         self.assertTrue(settings.comic_cover_alone)
 

@@ -709,6 +709,11 @@ class ComicReader(Reader, QWidget):
             self._loaded.add(index)
             if message:
                 self.notice.emit(message)
+        self.cache.set_window_center(
+            book.id,
+            self._index,
+            protected_indices=tuple(range(first, last + 1)),
+        )
 
     def _on_strip_page(self, index: int) -> None:
         """The page under the middle of the viewport changed.
@@ -1001,6 +1006,7 @@ class ComicReader(Reader, QWidget):
             if message:
                 self._message = message
                 self.notice.emit(message)
+        self.cache.set_window_center(book.id, self._index, protected_indices=pair)
 
     def _resolve_cover_alone(self) -> None:
         """Decide whether page 1 stands alone, for this book.
@@ -1069,6 +1075,7 @@ class ComicReader(Reader, QWidget):
             return
 
         pixmap, message = self.cache.load(book, self._index)
+        self.cache.set_window_center(book.id, self._index)
         self._message = message
         self._page_view.set_page(pixmap, message)
         page = book.page(self._index)
@@ -1088,17 +1095,56 @@ class ComicReader(Reader, QWidget):
         self._preload_timer.start()
 
     def _preload_neighbours(self) -> None:
-        """Decode the pages either side, so a page turn does not stall.
+        """Directionally prefetch pages within the back/ahead byte budgets.
 
-        Runs on a zero-delay timer so the page turn itself paints first.
+        Prefetches up to ``self._preload`` pages ahead (default 2, capped by the
+        ahead byte budget, default 40 MB) and at most 1 already-read page behind
+        (capped by the back byte budget, default 20 MB). Runs on a zero-delay
+        timer so the current page paints first.
         """
         book = self._book
-        if book is None:
+        if book is None or self._preload <= 0:
             return
+        center = self._index
+        self.cache.set_window_center(book.id, center)
+        back_limit = self.cache.back_budget_bytes
+        ahead_limit = self.cache.ahead_budget_bytes
+        back_used, ahead_used = self.cache.window_bytes(book.id, center)
+
+        def _estimated_cost(idx: int) -> int | None:
+            page = book.page(idx)
+            if page is not None and page.size_known and page.width > 0 and page.height > 0:
+                return int(page.width) * int(page.height) * 4
+            return None
+
+        # Ahead first (default 40 MB budget, up to self._preload pages).
         for delta in range(1, self._preload + 1):
-            for index in (self._index + delta, self._index - delta):
-                if 0 <= index < len(book.pages):
-                    self.cache.load(book, index)
+            index = center + delta
+            if index >= len(book.pages):
+                break
+            if (book.id, index) in self.cache:
+                continue
+            est = _estimated_cost(index)
+            if est is not None:
+                if ahead_used + est > ahead_limit:
+                    break
+            elif ahead_used >= ahead_limit:
+                break
+            pixmap, _msg = self.cache.load(book, index)
+            if pixmap is not None:
+                ahead_used += max(1, pixmap.width()) * max(1, pixmap.height()) * 4
+            if ahead_used >= ahead_limit:
+                break
+
+        # Behind: keep at most 1 already-read page prefetched within back budget (default 20 MB).
+        prev_index = center - 1
+        if prev_index >= 0 and (book.id, prev_index) not in self.cache:
+            est = _estimated_cost(prev_index)
+            can_load = (back_used + est <= back_limit) if est is not None else (back_used < back_limit)
+            if can_load:
+                self.cache.load(book, prev_index)
+
+        self.cache.set_window_center(book.id, center)
 
     def set_cache_mb(self, budget_mb: int) -> None:
         self.cache.set_budget_mb(budget_mb)

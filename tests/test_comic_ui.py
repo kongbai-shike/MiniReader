@@ -266,18 +266,43 @@ class TestPageCache(unittest.TestCase):
         self.assertIs(second, first, "第二次必须是同一个对象，不是重新解码")
 
     def test_the_budget_is_clamped_to_the_documented_range(self) -> None:
-        """64-1024：手改 settings.json 塞进 100000 不许把内存吃光。"""
+        """16-1024：手改 settings.json 塞进 100000 不许把内存吃光。"""
         cache = PageCache()
         cache.set_budget_mb(1)
-        self.assertEqual(cache.budget_mb, 64)
+        self.assertEqual(cache.budget_mb, 16)
         cache.set_budget_mb(99999)
         self.assertEqual(cache.budget_mb, 1024)
         cache.set_budget_mb(512)
         self.assertEqual(cache.budget_mb, 512)
 
-    def test_the_default_budget_is_256_mb(self) -> None:
-        self.assertEqual(DEFAULT_CACHE_MB, 256)
-        self.assertEqual(PageCache().budget_mb, 256)
+    def test_the_default_budget_is_60_mb_split_20_back_40_ahead(self) -> None:
+        self.assertEqual(DEFAULT_CACHE_MB, 60)
+        cache = PageCache()
+        self.assertEqual(cache.budget_mb, 60)
+        self.assertEqual(cache.back_budget_mb, 20)
+        self.assertEqual(cache.ahead_budget_mb, 40)
+
+    def test_directional_window_keeps_20mb_back_and_40mb_ahead(self) -> None:
+        """前 20 MB、后 40 MB：当前页必留，远端页按方向字节预算淘汰。"""
+        cache = PageCache()
+        # 1600x1600x4 = 10,240,000 B (~9.77 MiB, strictly < 10 MiB)
+        page_img, _ = decode(make_png(1600, 1600))
+        self.assertIsNotNone(page_img)
+        cache.set_budget_mb(120)
+        for idx in range(10):
+            cache.put(self.book.id, idx, page_img)
+        cache.set_window_center(self.book.id, 4, back_mb=20, ahead_mb=40)
+        self.assertIn((self.book.id, 4), cache, "当前页始终保留")
+        self.assertIn((self.book.id, 3), cache)
+        self.assertIn((self.book.id, 2), cache)
+        self.assertNotIn((self.book.id, 1), cache, "超过前 20 MB 必须淘汰更早的已读页")
+        self.assertNotIn((self.book.id, 0), cache)
+        for idx in (5, 6, 7, 8):
+            self.assertIn((self.book.id, idx), cache)
+        self.assertNotIn((self.book.id, 9), cache, "超过后 40 MB 必须淘汰更远的预读页")
+        back_b, ahead_b = cache.window_bytes(self.book.id, 4)
+        self.assertLessEqual(back_b, 20 * 1024 * 1024)
+        self.assertLessEqual(ahead_b, 40 * 1024 * 1024)
 
     def test_eviction_keeps_the_most_recent_page(self) -> None:
         """按**内存**淘汰而不是按页数：2500x2500 的图一张 25 MB。
@@ -758,6 +783,19 @@ class TestComicReaderAlone(unittest.TestCase):
         self.reader._preload_neighbours()
         self.assertIn((self.book.id, 1), self.reader.cache)
         self.assertNotIn((self.book.id, 3), self.reader.cache, "只预取一格，不是整本")
+
+    def test_directional_preloading_keeps_at_most_one_back_and_more_ahead(self) -> None:
+        many = open_book(make_cbz(self.tmp / "many.cbz", pages=8))
+        self.reader.set_preload(2)
+        self.reader.show_book(many, index=3)
+        self.reader._preload_neighbours()
+        # Current=3: ahead loads 4 and 5 (2 pages); behind loads at most 2 (1 page), never 1.
+        self.assertIn((many.id, 3), self.reader.cache)
+        self.assertIn((many.id, 4), self.reader.cache)
+        self.assertIn((many.id, 5), self.reader.cache)
+        self.assertIn((many.id, 2), self.reader.cache)
+        self.assertNotIn((many.id, 1), self.reader.cache)
+        self.assertNotIn((many.id, 6), self.reader.cache)
 
     def test_switching_books_forgets_the_old_pages(self) -> None:
         other = open_book(make_cbz(self.tmp / "other.cbz", pages=2))

@@ -28,9 +28,13 @@ from collections import OrderedDict
 
 from ..qt import QBuffer, QByteArray, QColor, QImageReader, QPainter, QPixmap, Qt
 
-#: Default cache budget in MB. The plan fixed 256 MB as the default with a
-#: 64-1024 range, and the settings dialog exposes it.
-DEFAULT_CACHE_MB = 256
+#: Default directional cache budgets in MB: keep up to 20 MB behind (already read)
+#: and 40 MB ahead (upcoming pages), for a 60 MB default total.
+DEFAULT_BACK_CACHE_MB = 20
+DEFAULT_AHEAD_CACHE_MB = 40
+DEFAULT_CACHE_MB = DEFAULT_BACK_CACHE_MB + DEFAULT_AHEAD_CACHE_MB
+MIN_CACHE_MB = 16
+MAX_CACHE_MB = 1024
 
 #: How many bytes of a page to read when probing its size. Every image header Qt
 #: understands is far smaller than this.
@@ -253,6 +257,9 @@ class PageCache:
         self._items: OrderedDict[tuple[str, int], QPixmap] = OrderedDict()
         self._bytes = 0
         self._budget = 0
+        self._back_budget = 0
+        self._ahead_budget = 0
+        self._protected_keys: set[tuple[str, int]] = set()
         self.set_budget_mb(budget_mb)
 
     # -- budget ---------------------------------------------------------------
@@ -261,16 +268,50 @@ class PageCache:
     def budget_mb(self) -> int:
         return self._budget // (1024 * 1024)
 
+    @property
+    def back_budget_mb(self) -> int:
+        return self._back_budget // (1024 * 1024)
+
+    @property
+    def ahead_budget_mb(self) -> int:
+        return self._ahead_budget // (1024 * 1024)
+
+    @property
+    def back_budget_bytes(self) -> int:
+        return self._back_budget
+
+    @property
+    def ahead_budget_bytes(self) -> int:
+        return self._ahead_budget
+
     def set_budget_mb(self, budget_mb: int) -> None:
-        """Change the budget, evicting immediately if the new one is smaller."""
+        """Change total budget (1/3 back, 2/3 ahead), evicting if needed."""
         try:
             value = int(budget_mb)
         except (TypeError, ValueError):
             value = DEFAULT_CACHE_MB
-        # The settings dialog clamps to 64-1024; clamp again here so a hand
-        # edited settings.json cannot make the cache useless or unbounded.
-        value = max(64, min(value, 1024))
+        # Clamp to MIN_CACHE_MB..MAX_CACHE_MB so a hand-edited settings.json
+        # cannot make the cache useless or unbounded.
+        value = max(MIN_CACHE_MB, min(value, MAX_CACHE_MB))
+        back_mb = value // 3
+        ahead_mb = value - back_mb
         self._budget = value * 1024 * 1024
+        self._back_budget = back_mb * 1024 * 1024
+        self._ahead_budget = ahead_mb * 1024 * 1024
+        self._evict()
+
+    def set_directional_budgets(self, back_mb: int, ahead_mb: int) -> None:
+        """Explicitly set behind/ahead byte budgets (in MB) and enforce them."""
+        back = max(0, int(back_mb))
+        ahead = max(0, int(ahead_mb))
+        total = max(MIN_CACHE_MB, min(back + ahead, MAX_CACHE_MB))
+        if back + ahead > MAX_CACHE_MB:
+            ratio = total / (back + ahead)
+            back = int(round(back * ratio))
+            ahead = total - back
+        self._back_budget = back * 1024 * 1024
+        self._ahead_budget = ahead * 1024 * 1024
+        self._budget = max(total, back + ahead) * 1024 * 1024
         self._evict()
 
     # -- accounting -----------------------------------------------------------
@@ -294,9 +335,101 @@ class PageCache:
         return max(1, pixmap.width()) * max(1, pixmap.height()) * 4
 
     def _evict(self) -> None:
-        while self._items and self._bytes > self._budget:
-            _key, pixmap = self._items.popitem(last=False)
+        if not self._items or self._bytes <= self._budget:
+            return
+        if not self._protected_keys:
+            while self._items and self._bytes > self._budget:
+                _key, pixmap = self._items.popitem(last=False)
+                self._bytes -= self._cost(pixmap)
+            return
+        for key in list(self._items):
+            if self._bytes <= self._budget:
+                break
+            if key in self._protected_keys:
+                continue
+            pixmap = self._items.pop(key)
             self._bytes -= self._cost(pixmap)
+
+    def window_bytes(self, book_id: str, current_index: int) -> tuple[int, int]:
+        """Return ``(back_bytes, ahead_bytes)`` cached for *book_id* around *current_index*."""
+        center = int(current_index)
+        back = 0
+        ahead = 0
+        for (bid, idx), pixmap in self._items.items():
+            if bid != book_id:
+                continue
+            cost = self._cost(pixmap)
+            if idx < center:
+                back += cost
+            elif idx > center:
+                ahead += cost
+        return back, ahead
+
+    def set_window_center(
+        self,
+        book_id: str,
+        current_index: int,
+        *,
+        back_mb: int | None = None,
+        ahead_mb: int | None = None,
+        protected_indices: tuple[int | None, ...] = (),
+    ) -> int:
+        """Trim *book_id*'s cache around *current_index* using directional byte budgets.
+
+        Already-read pages (``index < current_index``) are kept nearest-first within
+        ``back_budget`` (default 20 MB); upcoming pages (``index > current_index``) are
+        kept nearest-first within ``ahead_budget`` (default 40 MB). The displayed page(s)
+        always stay cached. Returns the number of evicted entries.
+        """
+        center = int(current_index)
+        back_limit = self._back_budget if back_mb is None else max(0, int(back_mb)) * 1024 * 1024
+        ahead_limit = self._ahead_budget if ahead_mb is None else max(0, int(ahead_mb)) * 1024 * 1024
+        protected: set[tuple[str, int]] = {(book_id, center)}
+        for idx in protected_indices:
+            if idx is not None:
+                protected.add((book_id, int(idx)))
+        self._protected_keys = protected
+
+        back_pages: list[tuple[int, tuple[str, int]]] = []
+        ahead_pages: list[tuple[int, tuple[str, int]]] = []
+        for key in self._items:
+            if key[0] != book_id or key in protected:
+                continue
+            idx = key[1]
+            if idx < center:
+                back_pages.append((idx, key))
+            elif idx > center:
+                ahead_pages.append((idx, key))
+
+        # Keep nearest pages first in each direction.
+        back_pages.sort(key=lambda item: item[0], reverse=True)
+        ahead_pages.sort(key=lambda item: item[0])
+
+        evicted = 0
+        used_back = 0
+        for _idx, key in back_pages:
+            cost = self._cost(self._items[key])
+            if used_back + cost <= back_limit:
+                used_back += cost
+            else:
+                pixmap = self._items.pop(key)
+                self._bytes -= self._cost(pixmap)
+                evicted += 1
+
+        used_ahead = 0
+        for _idx, key in ahead_pages:
+            cost = self._cost(self._items[key])
+            if used_ahead + cost <= ahead_limit:
+                used_ahead += cost
+            else:
+                pixmap = self._items.pop(key)
+                self._bytes -= self._cost(pixmap)
+                evicted += 1
+
+        before = len(self._items)
+        self._evict()
+        evicted += before - len(self._items)
+        return evicted
 
     # -- access ---------------------------------------------------------------
 
@@ -366,15 +499,17 @@ class PageCache:
         for key in keys:
             pixmap = self._items.pop(key)
             self._bytes -= self._cost(pixmap)
+        self._protected_keys = {k for k in self._protected_keys if k[0] != book_id}
         return len(keys)
 
     def clear(self) -> None:
         """Drop everything - used when the window hides or the book closes."""
         self._items.clear()
+        self._protected_keys.clear()
         self._bytes = 0
 
     def stats(self) -> str:
-        """One line for the tooltip, e.g. "缓存 12 页 / 84.3 MB"."""
+        """One line for the tooltip, e.g. "缓存 12 页 / 48.3 MB"."""
         return f"缓存 {len(self._items)} 页 / {self.mb_used:.1f} MB"
 
 

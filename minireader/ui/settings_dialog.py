@@ -1063,18 +1063,18 @@ class SettingsDialog(QDialog):
         mode_note.setWordWrap(True)
         form.addRow("", mode_note)
 
-        # 缓存预算。按解码后的像素算（宽 × 高 × 4 字节），所以一张 1224×1584 的
-        # PDF 页约占 7.4 MB。上限 1024 与 storage.clamp() 的范围一致。
+        # 缓存预算。按解码后的像素算（宽 × 高 × 4 字节），默认 60 MB（前 20 MB 留已读页，
+        # 后 40 MB 提前预读）。上限 1024 与 storage.clamp() 的范围一致。
         self.cache_slider, self.cache_value = _slider(
-            64, 1024, int(getattr(s, "comic_cache_mb", 256)), " MB"
+            16, 1024, int(getattr(s, "comic_cache_mb", 60)), " MB"
         )
-        self.cache_slider.setPageStep(64)
+        self.cache_slider.setPageStep(32)
         self.cache_slider.valueChanged.connect(self._on_cache_mb)
         form.addRow("页缓存上限", _row(self.cache_slider, self.cache_value))
 
         cache_note = QLabel(
-            "已经解码的页放在内存里，翻回上一页就不用重新解码。"
-            "调大更顺滑、更占内存；调小到 64 MB 时大约只能记住八张整页。"
+            "按解码后像素占用动态分配：前 1/3（默认 20 MB）保留已读页，后 2/3（默认 40 MB）提前预读；"
+            "超出预算自动淘汰远端页面，当前页始终保留。"
         )
         cache_note.setObjectName("Muted")
         cache_note.setWordWrap(True)
@@ -1082,9 +1082,9 @@ class SettingsDialog(QDialog):
 
         self.preload_spin = QSpinBox()
         self.preload_spin.setRange(0, 10)
-        self.preload_spin.setValue(int(getattr(s, "comic_preload", 3)))
+        self.preload_spin.setValue(int(getattr(s, "comic_preload", 2)))
         self.preload_spin.setSuffix(" 页")
-        form.addRow("预读前后", self.preload_spin)
+        form.addRow("向后预读", self.preload_spin)
 
         self.cover_alone_check = QCheckBox("双页模式下封面单独显示")
         self.cover_alone_check.setChecked(bool(getattr(s, "comic_cover_alone", True)))

@@ -207,8 +207,8 @@ class Settings:
     # the user has expressed any opinion about a particular book.
     comic_default_mode: str = "single"   # single | scroll | spread
     comic_default_zoom: str = "width"    # width | height | original
-    comic_cache_mb: int = 256            # decoded page cache; 64-1024
-    comic_preload: int = 3               # pages to decode either side; 0-10
+    comic_cache_mb: int = 60             # decoded page cache (1/3 back 20 MB, 2/3 ahead 40 MB); 16-1024
+    comic_preload: int = 2               # pages to prefetch ahead within ahead budget; 0-10
     comic_binding: str = "rtl"           # rtl (右綴じ) | ltr, for two-page mode
     comic_cover_alone: bool = True       # show page 1 by itself in two-page mode
     # Gap between the two pages in two-page mode, in pixels. 0 because scanned
@@ -322,8 +322,8 @@ class Settings:
         # Comic/PDF settings. The cache budget is clamped here as well as in
         # PageCache: a hand-edited settings.json must not be able to ask for a
         # 40 GB cache, and the reader must not have to defend itself twice.
-        self.comic_cache_mb = max(64, min(_as_int(self.comic_cache_mb, 256), 1024))
-        self.comic_preload = max(0, min(_as_int(self.comic_preload, 3), 10))
+        self.comic_cache_mb = max(16, min(_as_int(self.comic_cache_mb, 60), 1024))
+        self.comic_preload = max(0, min(_as_int(self.comic_preload, 2), 10))
         # 0-32 px, matching ui/spread.MAX_GUTTER. A negative gutter would make the
         # two pages overlap and the seam maths produce a negative width.
         self.comic_gutter = max(0, min(_as_int(self.comic_gutter, 0), 32))
