@@ -1084,6 +1084,41 @@ class MiniWindow(QWidget):
         except Exception:
             logger.exception("plugin startup failed; host continues without plugins")
 
+    def _sync_online_block_renderer(self, book) -> None:
+        """Attach the online_books QtBlockRenderer only while reading online books."""
+        text_reader = getattr(self, "_text_reader", None)
+        if text_reader is None or not hasattr(text_reader, "register_block_renderer"):
+            return
+        book_id = str(getattr(book, "id", "") or "")
+        is_online = (
+            book is not None
+            and (
+                not bool(getattr(book, "is_local", True))
+                or book_id.startswith("ol:")
+                or hasattr(book, "channel_id")
+            )
+        )
+        if not is_online:
+            text_reader.register_block_renderer(None)
+            return
+        renderer = None
+        manager = getattr(self, "plugin_manager", None)
+        if manager is not None:
+            try:
+                getter = getattr(manager, "get_plugin", None)
+                record = getter("online_books") if callable(getter) else None
+                plugin = getattr(record, "instance", None) if record is not None else None
+                if plugin is None and hasattr(manager, "plugins"):
+                    entry = manager.plugins.get("online_books")
+                    plugin = getattr(entry, "instance", None)
+                factory = getattr(plugin, "get_block_renderer", None)
+                if callable(factory):
+                    renderer = factory()
+            except Exception:  # noqa: BLE001 - online renderer failure must not break open
+                logger.exception("cannot obtain online_books block renderer")
+                renderer = None
+        text_reader.register_block_renderer(renderer)
+
     def _plugin_open_book(self, book) -> None:
         """ctx.open_book 的宿主实现：交给现有 ReaderView / 窗口管线。"""
         if book is None:
@@ -3236,6 +3271,7 @@ class MiniWindow(QWidget):
         # 先选 Reader 再显示：漫画要读的是页码而不是像素偏移，两件事必须发生在
         # show_chapter() 之前，否则第一帧会用错的控件渲染错的坐标。
         self._select_reader(book.kind)
+        self._sync_online_block_renderer(book)
         # 阅读模式也得在第一帧之前装回去：先按单页渲染一次再跳双页，是一次可见
         # 的闪烁，还白白解码一遍。竖窗里存下的双页由 restore_mode() 自己降级。
         if mode and book.kind == KIND_COMIC:

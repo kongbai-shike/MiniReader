@@ -27,7 +27,10 @@ The wheel model is ported from client.js:711-779:
 
 from __future__ import annotations
 
+import logging
+
 from ..core.book_base import KIND_TEXT, Position
+from ..core.rich_content import ImageBlock, parse_content_blocks, render_blocks_fallback
 from ..qt import (
     PROPORTIONAL_HEIGHT,
     QEasingCurve,
@@ -48,6 +51,8 @@ from ..qt import (
 )
 from .reader_base import Reader
 from .theme import ACTIVE_EXTRAS
+
+logger = logging.getLogger(__name__)
 
 # 让锚点行不要紧贴着视口上边缘，否则那行看起来像被切掉了半个字。
 _ANCHOR_PAD = 4
@@ -263,11 +268,43 @@ class ReaderView(Reader, QTextEdit):
         font-size change or a window resize. Bookmarks use the character form - a
         bookmark that lands on the wrong paragraph after the reader bumps the font
         size once is worse than no bookmark.
+
+        When ``body`` contains ``<img ...>`` elements, blocks are split via
+        :func:`minireader.core.rich_content.parse_content_blocks` and handed to
+        an optional registered :meth:`register_block_renderer` callback.  If no
+        renderer is registered, or it returns ``False`` / raises, the chapter
+        degrades cleanly to prose plus ``[图片加载失败: url]`` lines.
         """
         self._cancel_anim()
-        self.setPlainText(body or "")
-        # MUST follow setPlainText, which resets block formats.
-        self._apply_line_height()
+        text = body or ""
+        rendered = False
+        if "<img" in text.lower():
+            blocks = parse_content_blocks(text)
+            if any(isinstance(block, ImageBlock) for block in blocks):
+                renderer = self._block_renderer
+                if renderer is not None:
+                    try:
+                        render_fn = getattr(renderer, "render", renderer)
+                        rendered = bool(
+                            render_fn(
+                                self,
+                                blocks,
+                                offset=offset,
+                                at_end=at_end,
+                                char_offset=char_offset,
+                            )
+                        )
+                    except Exception:  # noqa: BLE001 - never blank the reading pane
+                        logger.exception("block renderer failed; falling back to plain text")
+                        rendered = False
+                if not rendered:
+                    self.setPlainText(render_blocks_fallback(blocks))
+                    self._apply_line_height()
+                    rendered = True
+        if not rendered:
+            self.setPlainText(text)
+            # MUST follow setPlainText, which resets block formats.
+            self._apply_line_height()
         self._target_char = None if char_offset is None else max(0, int(char_offset))
         self._target_offset = None if self._target_char is not None else (-1 if at_end else max(0, int(offset)))
         # Deferred: scrollbar maximum() is only meaningful after the layout pass.
@@ -464,6 +501,18 @@ class ReaderView(Reader, QTextEdit):
     # 都会盖掉 Qt 自己的实现，而 window.py:559 要用 self.reader.viewport()
     # 装事件过滤器、window.py:1843 要用它做边缘缩放的判定面。
     # 详见 reader_base.py 的模块说明。
+
+    #: Optional renderer for mixed text/image chapters (callable or object
+    #: exposing ``render(reader_view, blocks, *, offset, at_end, char_offset) -> bool``).
+    _block_renderer = None
+
+    def register_block_renderer(self, renderer) -> None:
+        """Register or clear (``None``) the optional rich-block renderer."""
+        self._block_renderer = renderer
+
+    def block_renderer(self):
+        """Return the currently registered rich-block renderer, or ``None``."""
+        return self._block_renderer
 
     #: 最近一次 show_book() 交给这本书；类级默认值让访问器在第一次打开书
     #: 之前也是安全的（这样 __init__ 不必新增任何一行）。

@@ -76,6 +76,8 @@ class OnlineBooksPlugin(PluginBase):
         #: GUI thread; repeated entry clicks raise the existing dialog instead
         #: of opening a second one.
         self._dialog: Any | None = None
+        #: Lazily created QtBlockRenderer for inline text/image online chapters.
+        self._block_renderer: Any | None = None
 
     # -- lazy channel subsystem ---------------------------------------------
     @property
@@ -150,6 +152,7 @@ class OnlineBooksPlugin(PluginBase):
         with self._manager_lock:
             manager = self._channel_manager
             self._channel_manager = None
+            self._block_renderer = None
             self._unloaded = True
         if manager is not None:
             try:
@@ -269,6 +272,29 @@ class OnlineBooksPlugin(PluginBase):
         return self._require_channel_manager().get_chapter_content(
             channel_id, remote_id, chapter_id, use_cache=use_cache
         )
+
+    def get_block_renderer(self) -> Any | None:
+        """Lazily build the QtBlockRenderer sharing the plugin's cache and HTTP client."""
+        if self._block_renderer is not None:
+            return self._block_renderer
+        if self._unloaded or self.cache_store is None:
+            return None
+        from .image_cache import ImageCacheStore
+        from .ui.block_renderer import QtBlockRenderer
+
+        image_cache = ImageCacheStore(self.cache_store.cache_dir)
+
+        def _shared_http_client() -> Any:
+            manager = self._channel_manager
+            if manager is None:
+                manager = self._ensure_channel_manager()
+            return getattr(manager, "http_client", None) if manager is not None else None
+
+        self._block_renderer = QtBlockRenderer(
+            image_cache=image_cache,
+            http_client_provider=_shared_http_client,
+        )
+        return self._block_renderer
 
     def _load_chapter_content(self, book: OnlineBook, chapter: OnlineChapter) -> str:
         """Default chapter loader: fetch through the channel manager/cache."""

@@ -131,6 +131,8 @@ QFontMetrics = QtGui.QFontMetrics
 QColor = QtGui.QColor
 QTextCursor = QtGui.QTextCursor
 QTextBlockFormat = QtGui.QTextBlockFormat
+QTextDocument = QtGui.QTextDocument
+QTextImageFormat = QtGui.QTextImageFormat
 QTextOption = QtGui.QTextOption
 QGuiApplication = QtGui.QGuiApplication
 QCursor = QtGui.QCursor
@@ -258,6 +260,14 @@ TRAY_CONTEXT = _enum(QSystemTrayIcon, "Context")
 # QTextBlockFormat::ProportionalHeight == 1. Spelled out because PyQt5 exposes the
 # bare name while Qt 6 nests it as QTextBlockFormat.LineHeightTypes.ProportionalHeight.
 PROPORTIONAL_HEIGHT = getattr(QTextBlockFormat, "ProportionalHeight", 1)
+# QTextDocument::ImageResource == 2 (nested under ResourceType on Qt 6).
+TEXT_DOC_IMAGE_RESOURCE = int(
+    getattr(
+        getattr(QTextDocument, "ResourceType", QTextDocument),
+        "ImageResource",
+        2,
+    )
+)
 
 
 # ---------------------------------------------------------------------------
