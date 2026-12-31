@@ -17,6 +17,7 @@ from __future__ import annotations
 import base64
 import copy
 import hashlib
+import html as html_lib
 import json
 import logging
 import math
@@ -275,6 +276,23 @@ def _headers(value: Any) -> dict[str, str]:
     return {}
 
 
+def _merge_headers(default_headers: Any, headers: Any) -> dict[str, str]:
+    defaults = _headers(default_headers)
+    explicit = _headers(headers)
+    if not defaults:
+        return explicit
+    if not explicit:
+        return defaults
+    explicit_keys = {key.lower() for key in explicit}
+    merged = {
+        key: value
+        for key, value in defaults.items()
+        if key.lower() not in explicit_keys
+    }
+    merged.update(explicit)
+    return merged
+
+
 def _http_call(
     http_client: Any,
     method: str,
@@ -283,14 +301,15 @@ def _http_call(
     base_url: str = "",
     body: Any = None,
     headers: Any = None,
+    default_headers: Any = None,
     with_response: bool = False,
 ) -> Any:
     if http_client is None:
         raise ChannelError("缺少 HTTP 客户端", "network_error", "legado")
     target = _validate_http_url(url, base_url)
-    header_map = _headers(headers)
+    header_map = _merge_headers(default_headers, headers)
     upper = str(method or "GET").upper()
-    if upper not in ("GET", "POST"):
+    if upper not in ("GET", "POST", "HEAD"):
         raise ChannelError(f"不支持的请求方法：{upper}", "invalid_method", "legado")
     body_text: str | None = None
     if body is not None:
@@ -1145,9 +1164,23 @@ def _handle_rpc(
     state: JSState,
     base_url: str,
 ) -> Any:
-    if kind in ("http.ajax", "http.connect"):
+    source_headers = state.source_info.get("header")
+    if kind == "http.ajax":
         return _http_call(
-            http_client, "GET", args[0] if args else "", base_url=base_url
+            http_client,
+            "GET",
+            args[0] if args else "",
+            base_url=base_url,
+            default_headers=source_headers,
+        )
+    if kind == "http.connect":
+        return _http_call(
+            http_client,
+            "GET",
+            args[0] if args else "",
+            base_url=base_url,
+            headers=args[1] if len(args) > 1 else None,
+            default_headers=source_headers,
         )
     if kind == "http.webView":
         # Headless approximation of Legado's WebView: a plain GET whose body
@@ -1163,6 +1196,7 @@ def _handle_rpc(
             args[0] if args else "",
             base_url=base_url,
             headers=args[1] if len(args) > 1 else None,
+            default_headers=source_headers,
             with_response=True,
         )
     if kind == "http.post":
@@ -1173,6 +1207,17 @@ def _handle_rpc(
             base_url=base_url,
             body=args[1] if len(args) > 1 else None,
             headers=args[2] if len(args) > 2 else None,
+            default_headers=source_headers,
+            with_response=True,
+        )
+    if kind == "http.head":
+        return _http_call(
+            http_client,
+            "HEAD",
+            args[0] if args else "",
+            base_url=base_url,
+            headers=args[1] if len(args) > 1 else None,
+            default_headers=source_headers,
             with_response=True,
         )
     if kind == "java.getString":
@@ -1418,6 +1463,31 @@ def _handle_rpc(
         value = _jsonable(args[0] if args else {})
         state.source_info["loginInfo"] = value if isinstance(value, dict) else {}
         return None
+    if kind == "source.removeLoginHeader":
+        state.source_info["loginHeader"] = ""
+        return None
+    if kind == "source.removeLoginInfo":
+        state.source_info["loginInfo"] = {}
+        return None
+    if kind == "java.urlEncode":
+        text = "" if not args or args[0] is None else str(args[0])
+        raw_charset = str(args[1] if len(args) > 1 and args[1] else "UTF-8").strip()
+        charset = "utf-8" if raw_charset.lower() == "utf8" else raw_charset
+        try:
+            return urllib.parse.quote_plus(text, encoding=charset)
+        except LookupError as exc:
+            raise ChannelError(f"不支持的字符集：{raw_charset}", "js_error", "legado") from exc
+    if kind == "java.urlDecode":
+        text = "" if not args or args[0] is None else str(args[0])
+        raw_charset = str(args[1] if len(args) > 1 and args[1] else "UTF-8").strip()
+        charset = "utf-8" if raw_charset.lower() == "utf8" else raw_charset
+        try:
+            return urllib.parse.unquote_plus(text, encoding=charset, errors="replace")
+        except LookupError as exc:
+            raise ChannelError(f"不支持的字符集：{raw_charset}", "js_error", "legado") from exc
+    if kind == "java.fromHtml":
+        text = "" if not args or args[0] is None else str(args[0])
+        return html_lib.unescape(text)
     if kind == "book.putVariable":
         key = args[0] if args else None
         value = _jsonable(args[1] if len(args) > 1 else None)
@@ -1822,6 +1892,52 @@ _PRELUDE = r"""
       get: function () { return JSON.stringify(this).length; },
       enumerable: false, configurable: true
     });
+    var __resultMapMethods = {
+      get: function (k) {
+        var key = String(k);
+        if (!Object.prototype.hasOwnProperty.call(this, key)) { return null; }
+        return this[key] === undefined ? null : this[key];
+      },
+      containsKey: function (k) {
+        return Object.prototype.hasOwnProperty.call(this, String(k));
+      },
+      put: function (k, v) {
+        this[String(k)] = v;
+        return v;
+      },
+      remove: function (k) {
+        var key = String(k);
+        if (!Object.prototype.hasOwnProperty.call(this, key)) { return null; }
+        var old = this[key] === undefined ? null : this[key];
+        delete this[key];
+        return old;
+      },
+      size: function () { return Object.keys(this).length; },
+      isEmpty: function () { return Object.keys(this).length === 0; },
+      keySet: function () { return Object.keys(this); },
+      values: function () {
+        var self = this;
+        return Object.keys(self).map(function (k) { return self[k]; });
+      },
+      entrySet: function () {
+        var self = this;
+        return Object.keys(self).map(function (k) {
+          return {
+            getKey: function () { return k; },
+            getValue: function () { return self[k]; }
+          };
+        });
+      }
+    };
+    for (var __rmKey in __resultMapMethods) {
+      if (Object.prototype.hasOwnProperty.call(__resultMapMethods, __rmKey) &&
+          !Object.prototype.hasOwnProperty.call(globalThis.result, __rmKey)) {
+        Object.defineProperty(globalThis.result, __rmKey, {
+          value: __resultMapMethods[__rmKey],
+          enumerable: false, configurable: true, writable: true
+        });
+      }
+    }
   }
   if (__seed.loginInit) {
     globalThis.result = {
@@ -1947,9 +2063,10 @@ _PRELUDE = r"""
       for (var i = 0; i < urls.length; i++) { out.push(java.ajax(urls[i])); }
       return out;
     },
-    connect: function (url) {
+    connect: function (url, headers) {
       var target = String(url);
-      return __legacyConnectResponse(__rpc("http.connect", [target]), target);
+      var args = arguments.length >= 2 ? [target, __nullable(headers)] : [target];
+      return __legacyConnectResponse(__rpc("http.connect", args), target);
     },
     get: function (first, headers) {
       if (arguments.length >= 2) {
@@ -2121,6 +2238,50 @@ _PRELUDE = r"""
     if (!target) { return ""; }
     return __rpc("http.webView", [String(target)]);
   },
+    getCookie: function (url, key) {
+      return globalThis.cookie.getCookie(url, key);
+    },
+    head: function (url, headers) {
+      return __legacyResponse(
+        __rpc("http.head", [String(url), __nullable(headers)])
+      );
+    },
+    splitNotBlank: function (value) {
+      if (value === undefined || value === null) { return []; }
+      var text = String(value);
+      if (!text.trim()) { return []; }
+      var seps = Array.prototype.slice.call(arguments, 1).filter(function (s) {
+        return s !== undefined && s !== null && String(s) !== "";
+      });
+      var parts = [text];
+      if (!seps.length) {
+        parts = text.split(/\s+/);
+      } else {
+        for (var si = 0; si < seps.length; si++) {
+          var sep = String(seps[si]);
+          var nextParts = [];
+          var pattern = null;
+          try { pattern = new RegExp(sep); } catch (e) { pattern = null; }
+          for (var pi = 0; pi < parts.length; pi++) {
+            var chunks = pattern ? parts[pi].split(pattern) : parts[pi].split(sep);
+            for (var ci = 0; ci < chunks.length; ci++) { nextParts.push(chunks[ci]); }
+          }
+          parts = nextParts;
+        }
+      }
+      var out = [];
+      for (var oi = 0; oi < parts.length; oi++) {
+        var trimmed = parts[oi].trim();
+        if (trimmed) { out.push(trimmed); }
+      }
+      return out;
+    },
+    fromHtml: function (html) {
+      return __rpc("java.fromHtml", [html === undefined || html === null ? "" : String(html)]);
+    },
+    toURL: function (str, base) {
+      return new __JavaURL(str, base);
+    },
     copyText: function () { return null; },
     getVerificationCode: function () { return null; }
   };
@@ -2794,6 +2955,24 @@ _PRELUDE = r"""
   __JavaURL.prototype.getRef = function () { return this.__url.ref === undefined ? null : this.__url.ref; };
   __JavaURL.prototype.getAuthority = function () { return String(this.__url.authority || ""); };
   __JavaURL.__javaClassName = "URL";
+  var __JavaURLEncoder = {
+    encode: function (s, charset) {
+      return __rpc("java.urlEncode", [
+        s === undefined || s === null ? "" : String(s),
+        charset === undefined || charset === null || String(charset) === "" ? "UTF-8" : String(charset)
+      ]);
+    }
+  };
+  __JavaURLEncoder.__javaClassName = "URLEncoder";
+  var __JavaURLDecoder = {
+    decode: function (s, charset) {
+      return __rpc("java.urlDecode", [
+        s === undefined || s === null ? "" : String(s),
+        charset === undefined || charset === null || String(charset) === "" ? "UTF-8" : String(charset)
+      ]);
+    }
+  };
+  __JavaURLDecoder.__javaClassName = "URLDecoder";
   var __JavaUtil = {
     Base64: __JavaBase64, Arrays: __JavaArrays,
     HashMap: __JavaHashMap, ArrayList: __JavaArrayList,
@@ -2828,7 +3007,7 @@ _PRELUDE = r"""
       Thread: { sleep: function () { return null; } }
     },
     util: __JavaUtil,
-    net: { URL: __JavaURL },
+    net: { URL: __JavaURL, URLEncoder: __JavaURLEncoder, URLDecoder: __JavaURLDecoder },
     security: __JavaSecurity,
     io: { ByteArrayOutputStream: __JavaByteArrayOutputStream },
     nio: {}
@@ -2852,7 +3031,7 @@ _PRELUDE = r"""
   globalThis.Packages.org.jsoup.parser = { Parser: __Parser };
   globalThis.java.util = __JavaUtil;
   globalThis.java.util.zip = __JavaUtil.zip;
-  globalThis.java.net = { URL: __JavaURL };
+  globalThis.java.net = { URL: __JavaURL, URLEncoder: __JavaURLEncoder, URLDecoder: __JavaURLDecoder };
   globalThis.java.io = { ByteArrayOutputStream: __JavaByteArrayOutputStream };
   globalThis.java.security = __JavaSecurity;
   globalThis.javax = { crypto: __JavaxCrypto };
@@ -2875,6 +3054,8 @@ _PRELUDE = r"""
     "java.util.Objects": __JavaUtil.Objects,
     "java.util.zip.Inflater": __JavaInflater,
     "java.net.URL": __JavaURL,
+    "java.net.URLEncoder": __JavaURLEncoder,
+    "java.net.URLDecoder": __JavaURLDecoder,
     "java.io.ByteArrayOutputStream": __JavaByteArrayOutputStream,
     "java.security.MessageDigest": __JavaMessageDigest,
     "javax.crypto.Cipher": __JavaCipher,
@@ -3127,6 +3308,19 @@ _PRELUDE = r"""
       __loginInfo = value && typeof value === "object" ? value : {};
       __sourceInfo.loginInfo = __loginInfo;
       __rpc("source.putLoginInfo", [__loginInfo]);
+      return null;
+    },
+    removeLoginHeader: function () {
+      __headerText = "";
+      __sourceInfo.loginHeader = "";
+      __source.header = "";
+      __rpc("source.removeLoginHeader", []);
+      return null;
+    },
+    removeLoginInfo: function () {
+      __loginInfo = {};
+      __sourceInfo.loginInfo = {};
+      __rpc("source.removeLoginInfo", []);
       return null;
     },
     getLoginHeaderMap: function () {
@@ -3650,7 +3844,8 @@ def eval_js(
     replay_mutating_kinds = frozenset({
         "java.put", "java.log", "java.toast", "source.put", "source.putVariable",
         "source.replaceVariable", "source.putLoginHeader",
-        "source.putLoginInfo", "book.putVariable", "cookie.set",
+        "source.putLoginInfo", "source.removeLoginHeader",
+        "source.removeLoginInfo", "book.putVariable", "cookie.set",
         "cookie.remove", "cookie.replace", "cache.put", "cache.remove",
     })
 

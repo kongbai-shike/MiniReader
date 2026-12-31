@@ -805,6 +805,453 @@ class LegadoSelectorAndRuntimeFallbackTests(unittest.TestCase):
                     reloaded.close()
 
 
+@unittest.skipUnless(HAS_RUNTIME, "py_mini_racer / V8 is not installed in this environment")
+class LegadoP0CompatTests(unittest.TestCase):
+    """Generic Legado JS compatibility: result Map, java.getCookie, headers & connect."""
+
+    def test_result_plain_object_has_non_enumerable_map_methods(self) -> None:
+        raw = {"abstract": "简介", "zero": 0, "empty": "", "flag": False}
+        out = eval_js(
+            """
+            var ref = result;
+            var initialKeys = Object.keys(result);
+            var initialJson = JSON.stringify(result);
+            var entryPairs = result.entrySet().map(function (e) {
+              return [e.getKey(), e.getValue()];
+            });
+            var putRet = result.put("extra", "新");
+            var sizeAfterPut = result.size();
+            var removed = result.remove("extra");
+            var removedMissing = result.remove("missing");
+            return {
+              sameRef: ref === result,
+              initialKeys: initialKeys,
+              initialJson: initialJson,
+              abs: result.get("abstract"),
+              zero: result.get("zero"),
+              empty: result.get("empty"),
+              flag: result.get("flag"),
+              missingIsNull: result.get("missing") === null,
+              hasAbs: result.containsKey("abstract"),
+              hasMissing: result.containsKey("missing"),
+              isEmpty: result.isEmpty(),
+              keySet: result.keySet(),
+              values: result.values(),
+              entryPairs: entryPairs,
+              putRet: putRet,
+              sizeAfterPut: sizeAfterPut,
+              removed: removed,
+              removedMissingIsNull: removedMissing === null,
+              finalKeys: Object.keys(result),
+              finalJson: JSON.stringify(result)
+            };
+            """,
+            result=raw,
+        )
+        self.assertTrue(out["sameRef"])
+        self.assertEqual(out["initialKeys"], ["abstract", "zero", "empty", "flag"])
+        self.assertEqual(json.loads(out["initialJson"]), raw)
+        self.assertEqual(out["abs"], "简介")
+        self.assertEqual(out["zero"], 0)
+        self.assertEqual(out["empty"], "")
+        self.assertIs(out["flag"], False)
+        self.assertTrue(out["missingIsNull"])
+        self.assertTrue(out["hasAbs"])
+        self.assertFalse(out["hasMissing"])
+        self.assertFalse(out["isEmpty"])
+        self.assertEqual(out["keySet"], ["abstract", "zero", "empty", "flag"])
+        self.assertEqual(out["values"], ["简介", 0, "", False])
+        self.assertEqual(
+            out["entryPairs"],
+            [["abstract", "简介"], ["zero", 0], ["empty", ""], ["flag", False]],
+        )
+        self.assertEqual(out["putRet"], "新")
+        self.assertEqual(out["sizeAfterPut"], 5)
+        self.assertEqual(out["removed"], "新")
+        self.assertTrue(out["removedMissingIsNull"])
+        self.assertEqual(out["finalKeys"], ["abstract", "zero", "empty", "flag"])
+        self.assertEqual(json.loads(out["finalJson"]), raw)
+
+    def test_result_map_methods_do_not_clobber_own_json_fields(self) -> None:
+        out = eval_js(
+            """
+            return {
+              sizeField: result.size,
+              getField: result.get,
+              hasSize: result.containsKey("size"),
+              keys: Object.keys(result)
+            };
+            """,
+            result={"size": "100万字", "get": "literal"},
+        )
+        self.assertEqual(out["sizeField"], "100万字")
+        self.assertEqual(out["getField"], "literal")
+        self.assertTrue(out["hasSize"])
+        self.assertEqual(out["keys"], ["size", "get"])
+
+    def test_java_get_cookie_forwards_both_arguments(self) -> None:
+        state = JSState()
+        out = eval_js(
+            """
+            cookie.setCookie("https://legado.test", "sessionid=abc123; theme=dark");
+            return {
+              all: java.getCookie("https://legado.test"),
+              sid: java.getCookie("https://legado.test", "sessionid"),
+              theme: java.getCookie("https://legado.test", "theme"),
+              missing: java.getCookie("https://legado.test", "nope")
+            };
+            """,
+            state=state,
+        )
+        self.assertEqual(out["all"], "sessionid=abc123; theme=dark")
+        self.assertEqual(out["sid"], "abc123")
+        self.assertEqual(out["theme"], "dark")
+        self.assertEqual(out["missing"], "")
+
+    def test_source_header_merged_and_connect_accepts_second_headers_arg(self) -> None:
+        class ResponseFakeHttp(FakeHttp):
+            def request_response(
+                self,
+                url: str,
+                *,
+                method: str = "GET",
+                body: str | None = None,
+                headers: dict | None = None,
+                encoding: str | None = None,
+                channel_id: str | None = None,
+                follow_redirects: bool = False,
+            ) -> dict:
+                text, final_url = self.request_text_with_url(
+                    url,
+                    method=method,
+                    body=body,
+                    headers=headers,
+                    encoding=encoding,
+                    channel_id=channel_id,
+                )
+                return {
+                    "body": text,
+                    "url": final_url,
+                    "status": 200,
+                    "headers": {},
+                }
+
+        http = ResponseFakeHttp(
+            {
+                "https://legado.test/ajax": "AJAX",
+                "https://legado.test/get1": "GET1",
+                "https://legado.test/get2": "GET2",
+                "https://legado.test/post": "POST",
+                "https://legado.test/conn1": "CONN1",
+                "https://legado.test/conn2": "CONN2",
+                "https://legado.test/conn3": "CONN3",
+            }
+        )
+        source = {
+            "bookSourceUrl": "https://legado.test",
+            "header": json.dumps(
+                {
+                    "Referer": "https://origin.test/",
+                    "User-Agent": "SourceUA",
+                    "X-From": "source",
+                }
+            ),
+        }
+        out = eval_js(
+            """
+            var a = java.ajax("https://legado.test/ajax");
+            var g1 = java.get("https://legado.test/get1").body();
+            var g2 = java.get("https://legado.test/get2", {
+              referer: "https://override-get.test/",
+              "X-Only": "get"
+            }).body();
+            var p = java.post("https://legado.test/post", "a=1", {
+              "X-From": "post"
+            }).body();
+            var c1 = java.connect("https://legado.test/conn1").body().string();
+            var c2resp = java.connect(
+              "https://legado.test/conn2",
+              '{"referer":"https://override-conn.test/","Authorization":"Bearer tok"}'
+            );
+            var c3resp = java.connect(
+              "https://legado.test/conn3",
+              { Authorization: "Bearer obj" }
+            );
+            return {
+              a: a,
+              g1: g1,
+              g2: g2,
+              p: p,
+              c1: c1,
+              c2: c2resp.body().string(),
+              c2Raw: c2resp.raw().string(),
+              c2Str: c2resp.string(),
+              c2BytesLen: c2resp.body().bytes().length,
+              c3: c3resp.body().string()
+            };
+            """,
+            source=source,
+            http_client=http,
+        )
+        self.assertEqual(out["a"], "AJAX")
+        self.assertEqual(out["g1"], "GET1")
+        self.assertEqual(out["g2"], "GET2")
+        self.assertEqual(out["p"], "POST")
+        self.assertEqual(out["c1"], "CONN1")
+        self.assertEqual(out["c2"], "CONN2")
+        self.assertEqual(out["c2Raw"], "CONN2")
+        self.assertEqual(out["c2Str"], "CONN2")
+        self.assertEqual(out["c2BytesLen"], 5)
+        self.assertEqual(out["c3"], "CONN3")
+
+        by_url = {call["url"]: call["headers"] for call in http.calls}
+        self.assertEqual(
+            by_url["https://legado.test/ajax"],
+            {
+                "Referer": "https://origin.test/",
+                "User-Agent": "SourceUA",
+                "X-From": "source",
+            },
+        )
+        self.assertEqual(
+            by_url["https://legado.test/get1"],
+            {
+                "Referer": "https://origin.test/",
+                "User-Agent": "SourceUA",
+                "X-From": "source",
+            },
+        )
+        self.assertEqual(
+            by_url["https://legado.test/get2"],
+            {
+                "User-Agent": "SourceUA",
+                "X-From": "source",
+                "referer": "https://override-get.test/",
+                "X-Only": "get",
+            },
+        )
+        self.assertEqual(
+            by_url["https://legado.test/post"],
+            {
+                "Referer": "https://origin.test/",
+                "User-Agent": "SourceUA",
+                "X-From": "post",
+            },
+        )
+        self.assertEqual(
+            by_url["https://legado.test/conn1"],
+            {
+                "Referer": "https://origin.test/",
+                "User-Agent": "SourceUA",
+                "X-From": "source",
+            },
+        )
+        self.assertEqual(
+            by_url["https://legado.test/conn2"],
+            {
+                "User-Agent": "SourceUA",
+                "X-From": "source",
+                "referer": "https://override-conn.test/",
+                "Authorization": "Bearer tok",
+            },
+        )
+        self.assertEqual(
+            by_url["https://legado.test/conn3"],
+            {
+                "Referer": "https://origin.test/",
+                "User-Agent": "SourceUA",
+                "X-From": "source",
+                "Authorization": "Bearer obj",
+            },
+        )
+
+    def test_source_header_dict_and_invalid_json_handled_cleanly(self) -> None:
+        http = FakeHttp(
+            {
+                "https://legado.test/dict": "DICT",
+                "https://legado.test/bad": "BAD",
+            }
+        )
+        eval_js(
+            'java.ajax("https://legado.test/dict")',
+            source={"header": {"X-Dict": "yes"}},
+            http_client=http,
+        )
+        eval_js(
+            'java.connect("https://legado.test/bad", \'{"X-Explicit":"ok"}\')',
+            source={"header": "{not-json"},
+            http_client=http,
+        )
+        self.assertEqual(http.calls[0]["headers"], {"X-Dict": "yes"})
+        self.assertEqual(http.calls[1]["headers"], {"X-Explicit": "ok"})
+
+
+@unittest.skipUnless(HAS_RUNTIME, "py_mini_racer / V8 is not installed in this environment")
+class LegadoTaskBCompatTests(unittest.TestCase):
+    """Task B: five high-priority generic Legado JS shims."""
+
+    def test_source_remove_login_info_and_header_clear_state(self) -> None:
+        state = JSState()
+        source = {
+            "bookSourceUrl": "https://legado.test",
+            "loginHeader": '{"Authorization":"Bearer abc"}',
+            "loginInfo": {"user": "demo"},
+        }
+        out = eval_js(
+            """
+            var beforeHdr = source.getLoginHeader();
+            var beforeInfo = source.getLoginInfoMap().get("user");
+            source.removeLoginHeader();
+            source.removeLoginInfo();
+            return {
+              beforeHdr: beforeHdr,
+              beforeInfo: beforeInfo,
+              afterHdr: source.getLoginHeader(),
+              afterInfoEmpty: source.getLoginInfoMap().isEmpty()
+            };
+            """,
+            source=source,
+            state=state,
+        )
+        self.assertEqual(out["beforeHdr"], '{"Authorization":"Bearer abc"}')
+        self.assertEqual(out["beforeInfo"], "demo")
+        self.assertEqual(out["afterHdr"], "")
+        self.assertTrue(out["afterInfoEmpty"])
+        self.assertEqual(state.source_info.get("loginHeader"), "")
+        self.assertEqual(state.source_info.get("loginInfo"), {})
+
+        persisted = eval_js(
+            "({h: source.getLoginHeader(), empty: source.getLoginInfoMap().isEmpty()})",
+            source={"bookSourceUrl": "https://legado.test"},
+            state=state,
+        )
+        self.assertEqual(persisted["h"], "")
+        self.assertTrue(persisted["empty"])
+
+    def test_url_encoder_and_decoder_utf8_gbk_and_defaults(self) -> None:
+        out = eval_js(
+            """
+            var encDef = Packages.java.net.URLEncoder.encode("三体 小说");
+            var decDef = Packages.java.net.URLDecoder.decode(encDef);
+            var encGbk = Packages.java.net.URLEncoder.encode("中文", "GBK");
+            var decGbk = Packages.java.net.URLDecoder.decode(encGbk, "GBK");
+            var decViaType = Java.type("java.net.URLDecoder").decode("%E4%B8%89%E4%BD%93+1", "UTF-8");
+            var emptyEnc = Packages.java.net.URLEncoder.encode("");
+            var emptyDec = Packages.java.net.URLDecoder.decode("");
+            return {
+              encDef: encDef,
+              decDef: decDef,
+              encGbk: encGbk,
+              decGbk: decGbk,
+              decViaType: decViaType,
+              emptyEnc: emptyEnc,
+              emptyDec: emptyDec
+            };
+            """
+        )
+        self.assertEqual(out["encDef"], "%E4%B8%89%E4%BD%93+%E5%B0%8F%E8%AF%B4")
+        self.assertEqual(out["decDef"], "三体 小说")
+        self.assertEqual(out["encGbk"], "%D6%D0%CE%C4")
+        self.assertEqual(out["decGbk"], "中文")
+        self.assertEqual(out["decViaType"], "三体 1")
+        self.assertEqual(out["emptyEnc"], "")
+        self.assertEqual(out["emptyDec"], "")
+
+    def test_java_head_returns_response_and_merges_source_headers(self) -> None:
+        class HeadFakeHttp(FakeHttp):
+            def request_response(
+                self,
+                url: str,
+                *,
+                method: str = "GET",
+                body: str | None = None,
+                headers: dict | None = None,
+                encoding: str | None = None,
+                channel_id: str | None = None,
+                follow_redirects: bool = False,
+            ) -> dict:
+                self.calls.append(
+                    {"url": url, "method": method, "headers": dict(headers or {})}
+                )
+                return {
+                    "body": "",
+                    "url": url,
+                    "status": 200,
+                    "headers": {"Content-Length": ["128"]},
+                }
+
+        http = HeadFakeHttp()
+        source = {
+            "bookSourceUrl": "https://legado.test",
+            "header": json.dumps({"Referer": "https://default.test/", "User-Agent": "SourceUA"}),
+        }
+        out = eval_js(
+            """
+            var r = java.head("https://legado.test/item", { referer: "https://head.test/" });
+            return {
+              status: r.statusCode(),
+              body: r.body(),
+              len: r.header("Content-Length")
+            };
+            """,
+            source=source,
+            http_client=http,
+        )
+        self.assertEqual(out, {"status": 200, "body": "", "len": "128"})
+        self.assertEqual(http.calls[0]["method"], "HEAD")
+        self.assertEqual(
+            http.calls[0]["headers"],
+            {"User-Agent": "SourceUA", "referer": "https://head.test/"},
+        )
+
+    def test_java_split_not_blank_edges(self) -> None:
+        out = eval_js(
+            """
+            return {
+              csv: java.splitNotBlank("玄幻, , 都市,  ,科幻", ","),
+              ws: java.splitNotBlank("甲   乙\\t丙\\n"),
+              empty: java.splitNotBlank("", ","),
+              blank: java.splitNotBlank("   ", ","),
+              nil: java.splitNotBlank(null, ","),
+              multi: java.splitNotBlank("a,b; c , ; d", ",", ";"),
+              literalBadRegex: java.splitNotBlank("x[y[ ", "[")
+            };
+            """
+        )
+        self.assertEqual(out["csv"], ["玄幻", "都市", "科幻"])
+        self.assertEqual(out["ws"], ["甲", "乙", "丙"])
+        self.assertEqual(out["empty"], [])
+        self.assertEqual(out["blank"], [])
+        self.assertEqual(out["nil"], [])
+        self.assertEqual(out["multi"], ["a", "b", "c", "d"])
+        self.assertEqual(out["literalBadRegex"], ["x", "y"])
+
+    def test_java_from_html_and_to_url(self) -> None:
+        out = eval_js(
+            """
+            var u = java.toURL("https://legado.test/book/42?lang=zh#top");
+            return {
+              decoded: java.fromHtml("A &amp; B &lt;tag&gt; &quot;hi&quot; &#x4e2d;"),
+              empty: java.fromHtml(""),
+              proto: u.getProtocol(),
+              host: u.getHost(),
+              path: u.getPath(),
+              query: u.getQuery(),
+              ref: u.getRef(),
+              full: u.toString()
+            };
+            """
+        )
+        self.assertEqual(out["decoded"], 'A & B <tag> "hi" 中')
+        self.assertEqual(out["empty"], "")
+        self.assertEqual(out["proto"], "https")
+        self.assertEqual(out["host"], "legado.test")
+        self.assertEqual(out["path"], "/book/42")
+        self.assertEqual(out["query"], "lang=zh")
+        self.assertEqual(out["ref"], "top")
+        self.assertEqual(out["full"], "https://legado.test/book/42?lang=zh#top")
+
+
 class RealLegadoDatasetTests(unittest.TestCase):
     """Acceptance counts against the user-provided real 852-source dataset."""
 
