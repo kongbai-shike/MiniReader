@@ -292,6 +292,24 @@ class TestSlidingWindow(unittest.TestCase):
         self.assertEqual(eager.rule_id, None)
         self.assertEqual(lazy.chapter_count, 5)
 
+    def test_heading_only_volume_chapter_keeps_heading_instead_of_blank_body(self) -> None:
+        text = (
+            "第1卷 光复燕云十六州\n \n"
+            "第1章 开端\n　　这是第一章正文。\n"
+            "第2卷 风起\n"
+            "第2章 后续\n　　这是第二章正文。\n"
+        )
+        self.path.write_text(text, encoding="utf-8")
+        lazy = self._lazy()
+        eager = self._eager()
+        self.assertTrue(lazy.is_windowed)
+        self.assertEqual(lazy.chapter_body(0), "第1卷 光复燕云十六州")
+        self.assertEqual(eager.chapter_body(0), "第1卷 光复燕云十六州")
+        self.assertEqual(lazy.chapter_body(2), "第2卷 风起")
+        self.assertEqual(eager.chapter_body(2), "第2卷 风起")
+        self.assertIn("这是第一章正文", lazy.chapter_body(1))
+        self.assertNotIn("第1章 开端", lazy.chapter_body(1))
+
     def test_large_unreadable_file_is_rejected_through_the_window_path(self) -> None:
         self.path.write_bytes(b"\xff" * (M.TXT_WINDOW_MIN_BYTES + 1024))
         with self.assertRaises(M.BookError) as caught:

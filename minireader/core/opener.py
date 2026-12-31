@@ -97,7 +97,13 @@ def _pdf_choice(path, prefer: str | None) -> str:
     return pdf_choice(path, prefer).kind
 
 
-def open_book(path, *, pdf_kind: str | None = None) -> BookBase:
+def open_book(
+    path,
+    *,
+    pdf_kind: str | None = None,
+    chapter_pattern: str | None = None,
+    chapter_rule_id: str | None = None,
+) -> BookBase:
     """Open `path` as whatever kind of book it is.
 
     `pdf_kind` is the caller's opinion about a PDF: `"text"`, `"comic"`, or
@@ -159,12 +165,20 @@ def open_book(path, *, pdf_kind: str | None = None) -> BookBase:
         layout, _progression, _spread = epub_layout(target)
         if layout == LAYOUT_PRE_PAGINATED:
             return ComicBook.from_epub(target)
-        return Book.from_path(target)
+        return Book.from_path(
+        target,
+        pattern=chapter_pattern,
+        rule_id=chapter_rule_id,
+    )
 
     if fmt.kind == KIND_COMIC:
         return ComicBook.from_path(target)
 
-    return Book.from_path(target)
+    return Book.from_path(
+        target,
+        pattern=chapter_pattern,
+        rule_id=chapter_rule_id,
+    )
 
 
 def open_book_kind(path, *, pdf_kind: str | None = None) -> str:

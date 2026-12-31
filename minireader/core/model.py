@@ -16,7 +16,14 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from .book_base import BookBase
-from .chapters import Chapter, SplitResult, is_ghost_pair, split_chapters_auto
+from .chapters import (
+    Chapter,
+    SplitResult,
+    first_readable_chapter_index,
+    is_ghost_pair,
+    split_chapters_auto,
+    step_readable_chapter_index,
+)
 from .encoding import DecodeError, Decoded, decode_txt
 from .formats import DOCX_EXTS, FB2_EXTS, HTML_EXTS
 from .txt_window import (
@@ -135,7 +142,14 @@ class Book(BookBase):
     # ---- construction ----------------------------------------------------
 
     @classmethod
-    def from_bytes(cls, data: bytes, path: str, force_encoding: str | None = None) -> "Book":
+    def from_bytes(
+        cls,
+        data: bytes,
+        path: str,
+        force_encoding: str | None = None,
+        pattern: str | None = None,
+        rule_id: str | None = None,
+    ) -> "Book":
         decoded: Decoded = decode_txt(data, force=force_encoding)
         return cls.from_text(
             decoded.text,
@@ -146,6 +160,8 @@ class Book(BookBase):
             notes=list(decoded.notes),
             size=len(data),
             mtime=_mtime_of(path),
+            pattern=pattern,
+            rule_id=rule_id,
         )
 
     @classmethod
@@ -161,6 +177,7 @@ class Book(BookBase):
         size: int | None = None,
         mtime: float | None = None,
         pattern: str | None = None,
+        rule_id: str | None = None,
     ) -> "Book":
         # The plugin normalised CRLF AFTER decoding (client.js:404). decode_txt does
         # it too, but doing it again here keeps from_text honest when called directly.
@@ -179,7 +196,7 @@ class Book(BookBase):
             confident=confident,
             text=normalized,
             chapters=split.chapters,
-            rule_id=split.rule_id,
+            rule_id=rule_id if (pattern and rule_id) else split.rule_id,
             notes=list(notes or []),
         )
 
@@ -189,6 +206,8 @@ class Book(BookBase):
         path: str | os.PathLike[str],
         force_encoding: str | None = None,
         window_min_bytes: int | None = None,
+        pattern: str | None = None,
+        rule_id: str | None = None,
     ) -> "Book":
         p = Path(path)
         try:
@@ -223,7 +242,11 @@ class Book(BookBase):
                 if window_encoding is not None:
                     try:
                         index = build_window_index(
-                            str(p), stat.st_size, window_encoding
+                            str(p),
+                            stat.st_size,
+                            window_encoding,
+                            pattern=pattern,
+                            rule_id=rule_id,
                         )
                     except WindowUnavailable:
                         index = None
@@ -238,7 +261,13 @@ class Book(BookBase):
         except OSError as exc:
             raise BookError(f"读取失败：{exc.strerror or exc}") from exc
         try:
-            return cls.from_bytes(data, str(p), force_encoding=force_encoding)
+            return cls.from_bytes(
+                data,
+                str(p),
+                force_encoding=force_encoding,
+                pattern=pattern,
+                rule_id=rule_id,
+            )
         except DecodeError as exc:
             raise BookError(str(exc)) from exc
 
@@ -631,12 +660,24 @@ class Book(BookBase):
             # chapter whose body IS the heading line still shows that line.
             while dropped > base and not "\n".join(lines[dropped:]).strip():
                 dropped -= 1
+            if not "\n".join(lines[dropped:]).strip():
+                return lines[0].strip()
         return "\n".join(lines[dropped:]).lstrip("\n")
 
     def clamp(self, index: int) -> int:
         if not self.chapters:
             return 0
         return max(0, min(index, len(self.chapters) - 1))
+
+    def is_volume_chapter(self, index: int) -> bool:
+        ch = self.chapter(index)
+        return bool(ch is not None and getattr(ch, "is_volume", False))
+
+    def first_readable_chapter(self) -> int:
+        return first_readable_chapter_index(self.chapters)
+
+    def step_readable_chapter(self, current: int, delta: int) -> int:
+        return step_readable_chapter_index(self.chapters, current, delta)
 
     def split_summary(self) -> str:
         """One line describing how this book was split - shown in the UI."""
@@ -727,6 +768,8 @@ class Progress:
     mode: str = ""
     #: Which reader a PDF opens in: "" (auto) | "text" | "comic".
     pdf_kind: str = ""
+    #: Per-book TXT chapter-splitting rule id or ``custom:<regex>``.
+    chapter_rule: str = ""
 
     def to_dict(self) -> dict:
         return {
@@ -735,6 +778,7 @@ class Progress:
             "page": int(self.page),
             "mode": str(self.mode or ""),
             "pdf_kind": str(self.pdf_kind or ""),
+            "chapter_rule": str(self.chapter_rule or ""),
         }
 
     @classmethod
@@ -744,12 +788,14 @@ class Progress:
         try:
             mode = data.get("mode", "")
             pdf_kind = data.get("pdf_kind", "")
+            chapter_rule = data.get("chapter_rule", "")
             return cls(
                 chapter=max(0, int(data.get("chapter", 0))),
                 offset=max(0, int(data.get("offset", 0))),
                 page=max(0, int(data.get("page", 0))),
                 mode=mode if isinstance(mode, str) else "",
                 pdf_kind=pdf_kind if isinstance(pdf_kind, str) else "",
+                chapter_rule=chapter_rule if isinstance(chapter_rule, str) else "",
             )
         except (TypeError, ValueError):
             return cls()

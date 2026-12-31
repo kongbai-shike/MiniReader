@@ -167,6 +167,7 @@ class ChapterListModel(QAbstractListModel):
     def __init__(self, parent=None) -> None:
         super().__init__(parent)
         self._source: list[str] = []
+        self._volume_flags: list[bool] = []
         self._lower: list[str] = []
         self._filtered: list[str] = []
         self._mapping: list[int] | None = None
@@ -193,6 +194,9 @@ class ChapterListModel(QAbstractListModel):
         if role == ROLE_ROW_TYPE:
             return ROW_CURRENT if self._chapter_at(row) == self._current else ROW_NORMAL
         if role == Qt.ToolTipRole:
+            ch_idx = self._chapter_at(row)
+            if 0 <= ch_idx < len(self._volume_flags) and self._volume_flags[ch_idx]:
+                return f"{self._filtered[row]}（卷标，点击跳转到本卷首章）"
             return self._filtered[row]
         if role == Qt.DecorationRole:
             return self._bar if self._chapter_at(row) == self._current else None
@@ -201,11 +205,17 @@ class ChapterListModel(QAbstractListModel):
                 return QBrush(QColor(current_row_colors()[1]))
             return None
         if role == Qt.ForegroundRole:
-            if self._chapter_at(row) == self._current:
+            ch_idx = self._chapter_at(row)
+            if ch_idx == self._current:
                 return QBrush(QColor(current_row_colors()[0]))
+            if 0 <= ch_idx < len(self._volume_flags) and self._volume_flags[ch_idx]:
+                return QBrush(QColor(PALETTE["muted"]))
             return None
         if role == Qt.FontRole:
-            if self._chapter_at(row) == self._current:
+            ch_idx = self._chapter_at(row)
+            if ch_idx == self._current or (
+                0 <= ch_idx < len(self._volume_flags) and self._volume_flags[ch_idx]
+            ):
                 font = QFont()
                 font.setBold(True)
                 return font
@@ -214,12 +224,19 @@ class ChapterListModel(QAbstractListModel):
 
     # ---- 数据 -------------------------------------------------------------
 
-    def set_chapters(self, titles) -> None:
+    def set_chapters(self, titles, *, volume_flags=None) -> None:
         """O(1)-ish：只换引用 + 一次模型重置，不为每章建对象。
 
         165 858 章实测远低于 1 秒（见 `tests/test_toc_panel.py` 的防回归断言）。
         """
         self._source = ["" if title is None else str(title) for title in (titles or [])]
+        if volume_flags is not None:
+            flags = [bool(flag) for flag in volume_flags]
+            if len(flags) < len(self._source):
+                flags.extend([False] * (len(self._source) - len(flags)))
+            self._volume_flags = flags[: len(self._source)]
+        else:
+            self._volume_flags = []
         self._lower = [title.casefold() for title in self._source]
         self._current = -1
         self._bar = make_bar_pixmap()
@@ -380,6 +397,7 @@ class TocPanel(QWidget):
     chapterChosen = Signal(int)      # 章序号（0 基）
     bookmarkChosen = Signal(int)     # 书签 id
     bookmarkDeleted = Signal(int)    # 书签 id，用户点了删除
+    ruleRequested = Signal()         # 用户要求打开 TXT 分章规则预览/切换面板
     closed = Signal()                # 用户要求关闭面板（Esc 或点 ✕）
 
     def __init__(self, parent=None) -> None:
@@ -416,6 +434,17 @@ class TocPanel(QWidget):
         self.title_label.setObjectName("TocTitle")
         row.addWidget(self.title_label)
         row.addStretch(1)
+
+        self.rule_button = QToolButton(self)
+        self.rule_button.setObjectName("TocRuleButton")
+        self.rule_button.setText("规则")
+        self.rule_button.setToolTip("预览与切换本书的 TXT 分章规则")
+        self.rule_button.setCursor(Qt.PointingHandCursor)
+        self.rule_button.setMinimumSize(36, MIN_TARGET)
+        self.rule_button.setAutoRaise(True)
+        self.rule_button.setVisible(False)
+        self.rule_button.clicked.connect(self.ruleRequested.emit)
+        row.addWidget(self.rule_button)
 
         self.close_button = QToolButton(self)
         self.close_button.setObjectName("TocClose")
@@ -511,8 +540,11 @@ class TocPanel(QWidget):
 
     # ---- 目录接口 ---------------------------------------------------------
 
-    def set_chapters(self, titles: list[str]) -> None:
-        self.model.set_chapters(titles)
+    def set_chapters(self, titles: list[str], *, volume_flags=None) -> None:
+        self.model.set_chapters(titles, volume_flags=volume_flags)
+
+    def set_rule_button_visible(self, visible: bool) -> None:
+        self.rule_button.setVisible(bool(visible))
 
     def set_current(self, index: int) -> None:
         """高亮当前章并滚到可见处；被过滤隐藏时不报错，只是没有可滚的行。

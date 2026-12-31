@@ -29,6 +29,7 @@ from .chapters import (
     clean_title,
     compile_pattern,
     is_ghost_pair,
+    is_volume_heading,
 )
 from .encoding import (
     _BOMS,
@@ -334,15 +335,26 @@ def _merge_raw(raw: list[_RawMark]) -> list[_RawMark]:
     return kept
 
 
-def _chapters_from_raw(marks: list[_RawMark], total_chars: int) -> list[Chapter]:
+def _chapters_from_raw(
+    marks: list[_RawMark],
+    total_chars: int,
+    *,
+    last_has_body: bool = True,
+) -> list[Chapter]:
     if not marks:
         return [Chapter("全文", 0, total_chars)]
     chapters: list[Chapter] = []
     if marks[0].start > 0:
         chapters.append(Chapter("前言", 0, marks[0].start, preface=True))
+    count = len(marks)
     for i, mark in enumerate(marks):
-        end = marks[i + 1].start if i + 1 < len(marks) else total_chars
-        chapters.append(Chapter(mark.title or f"章节 {i + 1}", mark.start, end))
+        end = marks[i + 1].start if i + 1 < count else total_chars
+        title = mark.title or f"章节 {i + 1}"
+        body_empty = (
+            marks[i + 1].blank_before if i + 1 < count else (not last_has_body)
+        )
+        is_vol = bool(body_empty and is_volume_heading(title))
+        chapters.append(Chapter(title, mark.start, end, is_volume=is_vol))
     return chapters
 
 
@@ -412,14 +424,26 @@ class TxtWindowIndex:
 
 
 def build_window_index(
-    path: str, size: int, encoding: WindowEncoding
+    path: str,
+    size: int,
+    encoding: WindowEncoding,
+    *,
+    pattern: str | None = None,
+    rule_id: str | None = None,
 ) -> TxtWindowIndex:
     """Scan a TXT file once and build chapter raw-byte ranges."""
     mode = _SAFE_MODES[encoding.codec]
-    pool: list[ChapterRule] = [
-        ChapterRule("default", DEFAULT_CHAPTER_RE),
-        *CHAPTER_RULES,
-    ]
+    custom_pattern = str(pattern).strip() if pattern else ""
+    if custom_pattern:
+        if not custom_pattern.startswith("^"):
+            # Unanchored regexes can match mid-line; delegate safely to eager path.
+            raise WindowUnavailable("custom pattern is not line-start anchored")
+        pool: list[ChapterRule] = [ChapterRule(rule_id or "custom", custom_pattern)]
+    else:
+        pool = [
+            ChapterRule("default", DEFAULT_CHAPTER_RE),
+            *CHAPTER_RULES,
+        ]
     regexes = [compile_pattern(rule.source) for rule in pool]
     counts = [0] * len(pool)
     shorts = [0] * len(pool)
@@ -430,6 +454,8 @@ def build_window_index(
 
     total_chars = 0
     replacements = 0
+    sample_parts: list[str] = []
+    sample_len = 0
     for byte_start, line, has_newline in _iter_decoded_lines(
         path, encoding.codec, mode
     ):
@@ -437,10 +463,14 @@ def build_window_index(
         line_start = total_chars
         total_chars += chars_here
         replacements += line.count("\ufffd")
+        if not custom_pattern and sample_len < 512 * 1024:
+            piece = line + ("\n" if has_newline else "")
+            sample_parts.append(piece)
+            sample_len += len(piece)
 
         matched: list[int] = []
         matched_set: set[int] = set()
-        if line and line[0] in _FIRST_CHARS:
+        if custom_pattern or (line and line[0] in _FIRST_CHARS):
             for i, rex in enumerate(regexes):
                 if capped[i]:
                     continue
@@ -499,24 +529,38 @@ def build_window_index(
 
     default_merged = _merge_raw(raws[0])
     final_marks: list[_RawMark]
-    rule_id: str | None
-    if len(default_merged) >= 2:
+    selected_rule_id: str | None
+    selected_pool_idx = 0
+    if custom_pattern:
         final_marks = default_merged
-        rule_id = None
+        selected_rule_id = rule_id or "custom"
+    elif len(default_merged) >= 2:
+        final_marks = default_merged
+        selected_rule_id = None
     else:
         scored = [score_out[rule.id] for rule in pool if rule.id in score_out]
         usable = [s for s in scored if s["shortRatio"] >= 0.5]
         usable.sort(key=lambda s: (-s["count"], -s["shortRatio"]))
         hit = usable[0] if usable else None
         if hit is not None and hit["count"] > len(default_merged):
-            hit_index = next(i for i, rule in enumerate(pool) if rule.id == hit["id"])
-            final_marks = _merge_raw(raws[hit_index])
-            rule_id = hit["id"]
+            selected_pool_idx = next(i for i, rule in enumerate(pool) if rule.id == hit["id"])
+            final_marks = _merge_raw(raws[selected_pool_idx])
+            selected_rule_id = hit["id"]
         else:
-            final_marks = default_merged
-            rule_id = None
+            # Check the extended Legado-inspired rule library on the leading
+            # 512 KB sample before giving up on chapter detection.
+            from .txt_toc_rules import detect_best_txt_rule
 
-    chapters = _chapters_from_raw(final_marks, total_chars)
+            ext_hit = detect_best_txt_rule("".join(sample_parts))
+            if ext_hit is not None and ext_hit["count"] > len(default_merged):
+                raise WindowUnavailable("matched extended TXT TOC rule")
+            final_marks = default_merged
+            selected_rule_id = None
+
+    last_has_body = bool(gap_dirty[selected_pool_idx]) if final_marks else True
+    chapters = _chapters_from_raw(
+        final_marks, total_chars, last_has_body=last_has_body
+    )
 
     if not final_marks:
         byte_starts = [0]
@@ -541,6 +585,6 @@ def build_window_index(
         notes=list(encoding.notes),
         total_chars=total_chars,
         chapters=chapters,
-        rule_id=rule_id,
+        rule_id=selected_rule_id,
         byte_ranges=byte_ranges,
     )

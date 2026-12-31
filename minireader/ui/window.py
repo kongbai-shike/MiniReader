@@ -1601,6 +1601,7 @@ class MiniWindow(QWidget):
         self.toc_panel.chapterChosen.connect(self._on_toc_chapter)
         self.toc_panel.bookmarkChosen.connect(self._on_bookmark_chosen)
         self.toc_panel.bookmarkDeleted.connect(self._on_bookmark_deleted)
+        self.toc_panel.ruleRequested.connect(self.open_toc_rule_dialog)
         self.toc_panel.closed.connect(self.close_toc)
         body_layout.addWidget(self.toc_panel)
 
@@ -3129,8 +3130,17 @@ class MiniWindow(QWidget):
                     # Hand the measurement back to `open_book()` so it does not have to
                     # measure the same document a second time.
                     prefer = choice.kind
+        saved_rule = ""
+        if _ext_of(path) == ".txt":
+            saved_rule = self.progress.get(book_id(path)).chapter_rule
+        ch_pattern, ch_rule_id = self._resolve_chapter_rule_spec(saved_rule)
         try:
-            book = open_book(path, pdf_kind=prefer)
+            book = open_book(
+                path,
+                pdf_kind=prefer,
+                chapter_pattern=ch_pattern,
+                chapter_rule_id=ch_rule_id,
+            )
         except BookError as exc:
             self._report_open_failure(str(exc))
             return False
@@ -3267,7 +3277,23 @@ class MiniWindow(QWidget):
         mode: str | None = None,
     ) -> None:
         self.book = book
-        self.chapter_index = book.clamp(chapter if chapter is not None else 0)
+        if chapter is None:
+            initial_ch = (
+                book.first_readable_chapter()
+                if book.kind == KIND_TEXT and hasattr(book, "first_readable_chapter")
+                else 0
+            )
+            self.chapter_index = book.clamp(initial_ch)
+        else:
+            clamped = book.clamp(chapter)
+            if (
+                book.kind == KIND_TEXT
+                and offset in (None, 0)
+                and hasattr(book, "is_volume_chapter")
+                and book.is_volume_chapter(clamped)
+            ):
+                clamped = book.step_readable_chapter(clamped, 1)
+            self.chapter_index = clamped
         # 先选 Reader 再显示：漫画要读的是页码而不是像素偏移，两件事必须发生在
         # show_chapter() 之前，否则第一帧会用错的控件渲染错的坐标。
         self._select_reader(book.kind)
@@ -3482,7 +3508,10 @@ class MiniWindow(QWidget):
             self._update_status()
             self.persist_progress()
             return
-        target = self.book.clamp(self.chapter_index + delta)
+        if self.book.kind == KIND_TEXT and hasattr(self.book, "step_readable_chapter"):
+            target = self.book.step_readable_chapter(self.chapter_index, delta)
+        else:
+            target = self.book.clamp(self.chapter_index + delta)
         if target == self.chapter_index:
             # 已经在首/末页，这一步没动。连续滚动模式下要说出来：右键菜单的
             # 「上一页/下一页」和底栏那两个胶囊钮都走这里，而模式 B 的页码是
@@ -3673,14 +3702,118 @@ class MiniWindow(QWidget):
     def _refresh_toc(self) -> None:
         book = self.book
         titles = [c.title for c in book.chapters] if book is not None else []
-        self.toc_panel.set_chapters(titles)
+        volume_flags = (
+            [bool(getattr(c, "is_volume", False)) for c in book.chapters]
+            if book is not None
+            else []
+        )
+        self.toc_panel.set_chapters(titles, volume_flags=volume_flags)
+        is_local_txt = bool(
+            book is not None
+            and getattr(book, "is_local", False)
+            and getattr(book, "source", "") == "txt"
+        )
+        if hasattr(self.toc_panel, "set_rule_button_visible"):
+            self.toc_panel.set_rule_button_visible(is_local_txt)
         self.toc_panel.set_current(self.chapter_index if book is not None else 0)
         self.reload_bookmarks()
 
     def _on_toc_chapter(self, index: int) -> None:
+        if (
+            self.book is not None
+            and self.book.kind == KIND_TEXT
+            and hasattr(self.book, "is_volume_chapter")
+            and self.book.is_volume_chapter(index)
+        ):
+            index = self.book.step_readable_chapter(index, 1)
         self.goto_chapter(index)
         # 选中一章就收起来：抽屉盖住正文，读者点目录的目的就是去看那一章。
         self.close_toc()
+
+    def _txt_toc_rule_store(self):
+        from ..core.txt_toc_rules import TxtTocRuleStore
+
+        base = Path(self._settings_path).parent if getattr(self, "_settings_path", None) else Path(".")
+        return TxtTocRuleStore(base / "txt_toc_rules.json")
+
+    def _resolve_chapter_rule_spec(self, rule_spec: str) -> tuple[str | None, str | None]:
+        spec = str(rule_spec or "").strip()
+        if not spec:
+            return None, None
+        if spec.startswith("custom:"):
+            pattern = spec[len("custom:") :].strip()
+            return (pattern, "custom") if pattern else (None, None)
+        rule = self._txt_toc_rule_store().get_rule(spec)
+        if rule is None or not rule.rule.strip():
+            return None, None
+        return rule.rule, rule.id
+
+    def open_toc_rule_dialog(self) -> None:
+        """Open the per-book TXT chapter-splitting rule preview/switch dialog."""
+        book = self.book
+        if (
+            book is None
+            or not getattr(book, "is_local", False)
+            or getattr(book, "source", "") != "txt"
+        ):
+            return
+        from .toc_rule_dialog import TocRuleDialog
+
+        try:
+            with open(book.path, "rb") as fh:
+                sample_bytes = fh.read(512 * 1024)
+            sample_text = sample_bytes.decode(
+                getattr(book, "encoding", "utf-8") or "utf-8",
+                errors="replace",
+            ).replace("\r\n", "\n").replace("\r", "\n")
+        except OSError as exc:
+            self.set_warning(f"无法读取预览样本：{exc}")
+            return
+
+        current_rule = self.progress.get(book.id).chapter_rule
+        store = self._txt_toc_rule_store()
+        dialog = TocRuleDialog(
+            sample_text=sample_text,
+            rule_store=store,
+            current_rule=current_rule,
+            parent=self,
+        )
+        with self.suspend_auto_hide():
+            runner = getattr(dialog, "exec_", None) or dialog.exec
+            accepted = runner()
+        if not accepted:
+            return
+        chosen = dialog.selected_rule
+        saved = self.progress.get(book.id)
+        self.progress.put(
+            book.id,
+            Progress(
+                chapter=saved.chapter,
+                offset=saved.offset,
+                page=saved.page,
+                mode=saved.mode,
+                pdf_kind=saved.pdf_kind,
+                chapter_rule=chosen,
+            ),
+        )
+        self.progress.save()
+        ch_pattern, ch_rule_id = self._resolve_chapter_rule_spec(chosen)
+        try:
+            reopened = open_book(
+                book.path,
+                chapter_pattern=ch_pattern,
+                chapter_rule_id=ch_rule_id,
+            )
+        except Exception as exc:  # noqa: BLE001
+            self.set_warning(f"重新分章失败：{exc}")
+            return
+        target_ch = (
+            reopened.first_readable_chapter()
+            if hasattr(reopened, "first_readable_chapter")
+            else 0
+        )
+        self.set_book(reopened, chapter=target_ch, offset=0)
+        self.set_warning(f"已应用分章规则：{reopened.chapter_count} 章")
 
     # ---- 书签 ------------------------------------------------------------
 
@@ -4649,12 +4782,21 @@ class MiniWindow(QWidget):
                 page=self.chapter_index,
                 mode=self._comic_reader.mode,
                 pdf_kind=self._remembered_pdf_kind(),
+                chapter_rule=self._remembered_chapter_rule(),
             )
         return Progress(
             chapter=self.chapter_index,
             offset=self.reader.current_offset(),
             pdf_kind=self._remembered_pdf_kind(),
+            chapter_rule=self._remembered_chapter_rule(),
         )
+
+    def _remembered_chapter_rule(self) -> str:
+        if self.book is None or not getattr(self.book, "is_local", False):
+            return ""
+        if getattr(self.book, "source", "") != "txt":
+            return ""
+        return self.progress.get(self.book.id).chapter_rule
 
     def _remembered_pdf_kind(self) -> str:
         """This book's stored "read it as ..." answer, or "" when there is none.

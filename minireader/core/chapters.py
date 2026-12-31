@@ -36,7 +36,7 @@ import difflib
 import re
 import unicodedata
 from collections.abc import Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 # Horizontal whitespace only. NOT \s - see the module docstring.
 H = "[ \t\u3000]"
@@ -114,10 +114,70 @@ class Chapter:
     start: int
     end: int
     preface: bool = False
+    is_volume: bool = False
 
     @property
     def length(self) -> int:
         return self.end - self.start
+
+
+_VOLUME_HEAD_RE = re.compile(
+    f"^{H}*(?:第{H}*{CN_NUM}{H}*[卷部篇]|卷{H}*{CN_NUM})"
+)
+
+
+def is_volume_heading(title: str) -> bool:
+    """True when *title* looks like a volume divider rather than a story chapter."""
+    cleaned = str(title or "").strip()
+    if not cleaned or len(cleaned) > SHORT_TITLE_LEN or cleaned.endswith("。"):
+        return False
+    if "章" in cleaned or "节" in cleaned or "回" in cleaned:
+        return False
+    return _VOLUME_HEAD_RE.match(cleaned) is not None
+
+
+def mark_empty_volume_chapters(text: str, chapters: list[Chapter]) -> list[Chapter]:
+    """Tag volume headings that contain no body text of their own as ``is_volume=True``."""
+    if not chapters:
+        return chapters
+    out: list[Chapter] = []
+    for ch in chapters:
+        if not ch.preface and is_volume_heading(ch.title):
+            raw = text[ch.start : ch.end]
+            lines = raw.split("\n")
+            rest = "\n".join(lines[1:]) if lines and lines[0].strip() == ch.title else raw
+            if not rest.strip():
+                out.append(replace(ch, is_volume=True))
+                continue
+        out.append(ch)
+    return out
+
+
+def first_readable_chapter_index(chapters: Sequence[Chapter]) -> int:
+    """Return the first non-volume chapter index, falling back to ``0``."""
+    for idx, ch in enumerate(chapters):
+        if not getattr(ch, "is_volume", False):
+            return idx
+    return 0
+
+
+def step_readable_chapter_index(
+    chapters: Sequence[Chapter], current: int, delta: int
+) -> int:
+    """Advance/retreat from *current*, skipping pure volume-divider chapters."""
+    total = len(chapters)
+    if total == 0:
+        return 0
+    cur = max(0, min(int(current), total - 1))
+    if delta == 0:
+        return cur
+    direction = 1 if delta > 0 else -1
+    idx = cur + direction
+    while 0 <= idx < total:
+        if not getattr(chapters[idx], "is_volume", False):
+            return idx
+        idx += direction
+    return cur
 
 
 @dataclass(frozen=True)
@@ -192,7 +252,7 @@ def chapters_from_marks(text: str, marks: list[Chapter]) -> list[Chapter]:
     for i, mark in enumerate(marks):
         end = marks[i + 1].start if i + 1 < len(marks) else len(text)
         chapters.append(Chapter(mark.title or f"{TXT_CHAPTER} {i + 1}", mark.start, end))
-    return chapters
+    return mark_empty_volume_chapters(text, chapters)
 
 
 # ---- ghost headings -------------------------------------------------------
@@ -547,10 +607,21 @@ def split_chapters_auto(text: str, pattern_source: str | None = None) -> SplitRe
     The verdict and the table of contents are two different questions.
     """
     marks = merge_ghost_headings(text, marks_from(text, pattern_source))
+    if pattern_source:
+        # Respect an explicit user/per-book rule verbatim.
+        if marks:
+            return SplitResult(chapters_from_marks(text, marks), None, len(marks))
     if len(marks) >= 2:
         return SplitResult(chapters_from_marks(text, marks), None, len(marks))
     hit = detect_chapter_re(text)
     if hit and hit["count"] > len(marks):
         better = merge_ghost_headings(text, marks_from(text, hit["source"]))
         return SplitResult(chapters_from_marks(text, better), hit["id"], len(better))
+    if not pattern_source:
+        from .txt_toc_rules import detect_best_txt_rule
+
+        ext_hit = detect_best_txt_rule(text)
+        if ext_hit is not None and ext_hit["count"] > len(marks):
+            better = merge_ghost_headings(text, marks_from(text, ext_hit["source"]))
+            return SplitResult(chapters_from_marks(text, better), ext_hit["id"], len(better))
     return SplitResult(chapters_from_marks(text, marks), None, len(marks))
