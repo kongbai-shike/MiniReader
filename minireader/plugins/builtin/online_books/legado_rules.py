@@ -925,13 +925,15 @@ def _evaluate_js_template(
     source: Mapping[str, Any] | None,
     js_state: Any,
     http_client: Any,
+    node: Any = None,
 ) -> str:
     state = _js_state_for(source, js_state)
 
     def call(script: str) -> str:
+        initial = _js_initial_result(node, "text", script) if node is not None else ""
         value = _js_call(
             script,
-            result="",
+            result=initial,
             base_url=base_url,
             source=source,
             js_state=state,
@@ -1036,6 +1038,7 @@ def _render_template(
             source=source,
             js_state=js_state,
             http_client=http_client,
+            node=node,
         )
     return rendered
 

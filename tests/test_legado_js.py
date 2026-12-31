@@ -1399,6 +1399,207 @@ class LegadoTaskFCompatTests(unittest.TestCase):
         self.assertEqual(from_book, {"idx": 12, "title": "第十二章"})
 
 
+class LegadoStdJavaCompatTests(unittest.TestCase):
+    """Generic Java/Rhino stdlib and Legado JsExtensions sandbox shims."""
+
+    def test_big_integer_arithmetic_bitwise_and_bytes(self) -> None:
+        result = eval_js(
+            """
+            var BI = Packages.java.math.BigInteger;
+            var max64 = new BI("18446744073709551615");
+            var one = BI.ONE;
+            var shifted = max64.xor(one).shiftRight(2).and(new BI("ff", 16));
+            var fromBytes = new BI([-128]);
+            var modNeg = new BI("-3").mod(new BI("5"));
+            var viaType = Java.type("java.math.BigInteger").valueOf(42);
+            ({
+                shifted: shifted.toString(),
+                intVal: new BI("2147483648").intValue(),
+                fromBytes: fromBytes.toString(),
+                toBytes: new BI("255").toByteArray(),
+                modNeg: modNeg.toString(),
+                viaType: viaType.add(BI.TEN).toString(16),
+                bitLen: max64.bitLength(),
+                eq: new BI("123").equals(BI.valueOf(123)),
+                cmp: BI.ZERO.compareTo(BI.ONE),
+                pow: new BI("2").pow(70).toString(),
+                testBit: new BI("5").testBit(2),
+                setBit: new BI("4").setBit(0).toString(),
+                andNot: new BI("7").andNot(new BI("2")).toString(),
+                notVal: new BI("0").not().toString(),
+            })
+            """
+        )
+        self.assertEqual(result["shifted"], "255")
+        self.assertEqual(result["intVal"], -2147483648)
+        self.assertEqual(result["fromBytes"], "-128")
+        self.assertEqual(result["toBytes"], [0, -1])
+        self.assertEqual(result["modNeg"], "2")
+        self.assertEqual(result["viaType"], "34")
+        self.assertEqual(result["bitLen"], 64)
+        self.assertTrue(result["eq"])
+        self.assertEqual(result["cmp"], -1)
+        self.assertEqual(result["pow"], str(2**70))
+        self.assertTrue(result["testBit"])
+        self.assertEqual(result["setBit"], "5")
+        self.assertEqual(result["andNot"], "5")
+        self.assertEqual(result["notVal"], "-1")
+
+        with self.assertRaises(ChannelError):
+            eval_js('new Packages.java.math.BigInteger("not-a-number")')
+
+    def test_secure_random_fills_byte_arrays_and_scalar_helpers(self) -> None:
+        result = eval_js(
+            """
+            var SR = Java.type("java.security.SecureRandom");
+            var rng = new SR();
+            var a = new Array(32).fill(0);
+            var b = new Array(32).fill(0);
+            rng.nextBytes(a);
+            rng.nextBytes(b);
+            var seed = rng.generateSeed(16);
+            ({
+                a: a,
+                b: b,
+                seedLen: seed.length,
+                bounded: rng.nextInt(100),
+                flag: rng.nextBoolean(),
+            })
+            """
+        )
+        self.assertEqual(len(result["a"]), 32)
+        self.assertEqual(len(result["b"]), 32)
+        self.assertTrue(all(-128 <= x <= 127 for x in result["a"]))
+        self.assertNotEqual(result["a"], result["b"])
+        self.assertEqual(result["seedLen"], 16)
+        self.assertTrue(0 <= result["bounded"] < 100)
+        self.assertIsInstance(result["flag"], bool)
+
+    def test_byte_array_input_stream_and_gzip_input_stream_roundtrip(self) -> None:
+        import gzip
+
+        payload = "摸鱼阅读器 GZIP 流解压测试 🚀".encode("utf-8")
+        compressed = [b - 256 if b > 127 else b for b in gzip.compress(payload)]
+        result = eval_js(
+            """
+            var BAIS = Packages.java.io.ByteArrayInputStream;
+            var GZIP = Java.type("java.util.zip.GZIPInputStream");
+            var BAOS = Packages.java.io.ByteArrayOutputStream;
+            var bais = new BAIS(result);
+            var gz = new GZIP(bais);
+            var out = new BAOS();
+            var buf = new Array(8);
+            var n;
+            while ((n = gz.read(buf)) !== -1) {
+                out.write(buf.slice(0, n));
+            }
+            gz.close();
+            out.toString("UTF-8");
+            """,
+            result=compressed,
+        )
+        self.assertEqual(result, "摸鱼阅读器 GZIP 流解压测试 🚀")
+
+        with self.assertRaises(ChannelError):
+            eval_js(
+                """
+                var gz = new Packages.java.util.zip.GZIPInputStream(
+                    new Packages.java.io.ByteArrayInputStream([1, 2, 3, 4])
+                );
+                gz.read([0, 0]);
+                """
+            )
+
+    def test_byte_array_input_stream_offset_mark_reset_and_skip(self) -> None:
+        result = eval_js(
+            """
+            var bais = new Packages.java.io.ByteArrayInputStream([10, 20, 30, 40, 50], 1, 3);
+            var first = bais.read();
+            bais.mark(10);
+            var skipped = bais.skip(1);
+            var afterSkip = bais.read();
+            bais.reset();
+            var rest = bais.readAllBytes();
+            ({first: first, skipped: skipped, afterSkip: afterSkip, rest: rest, avail: bais.available()})
+            """
+        )
+        self.assertEqual(
+            result,
+            {"first": 20, "skipped": 1, "afterSkip": 40, "rest": [30, 40], "avail": 0},
+        )
+
+    def test_download_file_read_txt_file_sandbox_and_open_url(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            state = JSState(cache_dir=Path(tmp))
+            result = eval_js(
+                """
+                var path = java.downloadFile("hello sandbox 缓存", "https://example.invalid/state.json");
+                var readBack = java.readTxtFile(path);
+                var missing = java.readTxtFile("does/not/exist.txt");
+                var traversal = java.readTxtFile("../outside.txt");
+                var absAttempt = java.readTxtFile("/etc/passwd");
+                java.openUrl("https://example.invalid/login");
+                ({path: path, readBack: readBack, missing: missing, traversal: traversal, absAttempt: absAttempt})
+                """,
+                state=state,
+            )
+            self.assertTrue(result["path"].startswith("cache/"))
+            self.assertEqual(result["readBack"], "hello sandbox 缓存")
+            self.assertEqual(result["missing"], "")
+            self.assertEqual(result["traversal"], "")
+            self.assertEqual(result["absAttempt"], "")
+            self.assertIn("[openUrl] https://example.invalid/login", state.logs)
+            # Persists inside sandboxed cache_dir so a fresh JSState reads it back.
+            disk_file = Path(tmp) / result["path"]
+            self.assertTrue(disk_file.is_file())
+            fresh = JSState(cache_dir=Path(tmp))
+            self.assertEqual(
+                eval_js(f'java.readTxtFile("{result["path"]}")', state=fresh),
+                "hello sandbox 缓存",
+            )
+        # In-memory state (cache_dir=None) also supports same-script write+read.
+        mem_state = JSState()
+        self.assertEqual(
+            eval_js(
+                'var p = java.downloadFile("mem-only", "https://example.invalid/m.json"); java.readTxtFile(p);',
+                state=mem_state,
+            ),
+            "mem-only",
+        )
+
+    def test_inline_template_js_receives_node_with_map_get(self) -> None:
+        from minireader.plugins.builtin.online_books.legado_rules import legado_search
+
+        source = {
+            "bookSourceUrl": "https://example.invalid",
+            "bookSourceName": "InlineResultSource",
+            "searchUrl": "https://example.invalid/search?q={{key}}",
+            "ruleSearch": {
+                "bookList": "$.items[*]",
+                "name": "$.title",
+                "author": "$.author",
+                "bookUrl": "https://example.invalid/book/{{$.id}}",
+                "intro": "{{String(result.get('abstract') || '').trim()}}",
+            },
+        }
+        payload = json.dumps({
+            "items": [
+                {"id": "1", "title": "书甲", "author": "作者", "abstract": "  简介正文  "}
+            ]
+        })
+        fake = FakeHttp({
+            "https://example.invalid/search?q=%E6%B5%8B%E8%AF%95": payload,
+        })
+        hits = legado_search(
+            source,
+            "测试",
+            http_client=fake,
+            js_state=JSState(),
+        )
+        self.assertEqual(len(hits), 1)
+        self.assertEqual(hits[0][0].intro, "简介正文")
+
+
 class RealLegadoDatasetTests(unittest.TestCase):
     """Acceptance counts against the user-provided real 852-source dataset."""
 

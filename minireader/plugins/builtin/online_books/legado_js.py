@@ -17,11 +17,14 @@ from __future__ import annotations
 import base64
 import copy
 import datetime
+import gzip
 import hashlib
 import html as html_lib
+import io
 import json
 import logging
 import math
+import os
 import re
 import threading
 import time
@@ -30,6 +33,7 @@ import urllib.parse
 import zlib
 from contextlib import contextmanager
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Any, Mapping
 
 from .channels.base import ChannelError
@@ -127,6 +131,8 @@ class JSState:
     cookies: dict[str, str] = field(default_factory=dict)
     cache: dict[str, Any] = field(default_factory=dict)
     cache_expiry: dict[str, float] = field(default_factory=dict)
+    files: dict[str, str] = field(default_factory=dict)
+    cache_dir: str | Path | None = None
     cookie_get: Any = field(default=None, repr=False, compare=False)
     cookie_sink: Any = field(default=None, repr=False, compare=False)
     cookie_remove: Any = field(default=None, repr=False, compare=False)
@@ -1340,7 +1346,11 @@ def _handle_rpc(
         # is returned to the script.  JavaScript-rendered pages still require
         # a real browser engine, but static pages work without one.
         return _http_call(
-            http_client, "GET", args[0] if args else "", base_url=base_url
+            http_client,
+            "GET",
+            args[0] if args else "",
+            base_url=base_url,
+            default_headers=source_headers,
         )
     if kind == "http.get":
         return _http_call(
@@ -1387,6 +1397,95 @@ def _handle_rpc(
         )
     if kind == "java.randomUUID":
         return str(uuid.uuid4())
+    if kind == "java.randomBytes":
+        try:
+            length = int(args[0] if args else 0)
+        except (TypeError, ValueError) as exc:
+            raise ChannelError("SecureRandom 字节长度无效", "js_error", "legado") from exc
+        if length < 0 or length > 65536:
+            raise ChannelError("SecureRandom 字节长度超出限制", "js_error", "legado")
+        return _signed_byte_list(os.urandom(length))
+    if kind == "java.gunzip":
+        raw = bytes(int(item) & 0xFF for item in (args[0] or []))
+        max_bytes = 16 * 1024 * 1024
+        try:
+            with gzip.GzipFile(fileobj=io.BytesIO(raw), mode="rb") as stream:
+                chunks: list[bytes] = []
+                total = 0
+                while True:
+                    chunk = stream.read(65536)
+                    if not chunk:
+                        break
+                    total += len(chunk)
+                    if total > max_bytes:
+                        raise ChannelError("GZIP 解压结果超过大小限制", "js_error", "legado")
+                    chunks.append(chunk)
+            return _signed_byte_list(b"".join(chunks))
+        except ChannelError:
+            raise
+        except (OSError, EOFError, zlib.error) as exc:
+            raise ChannelError(f"GZIP 解压失败：{exc}", "js_error", "legado") from exc
+    if kind == "java.downloadFile":
+        # Legado JsExtensions supports downloadFile(url) and downloadFile(content, url).
+        # Store strictly inside the per-source sandboxed cache namespace.
+        if len(args) >= 2 and args[1] is not None:
+            content_text = "" if args[0] is None else str(args[0])
+            url_text = str(args[1])
+        else:
+            url_text = str(args[0] if args else "")
+            if not url_text:
+                return ""
+            content_text = _http_call(
+                http_client,
+                "GET",
+                url_text,
+                base_url=base_url,
+                default_headers=source_headers,
+            )
+        digest = hashlib.md5(url_text.encode("utf-8", "surrogatepass")).hexdigest()
+        rel_key = f"cache/{digest}"
+        state.files[rel_key] = content_text
+        if state.cache_dir:
+            try:
+                root = Path(state.cache_dir).resolve()
+                target = (root / "cache" / digest).resolve()
+                if target.is_relative_to(root):
+                    target.parent.mkdir(parents=True, exist_ok=True)
+                    target.write_text(content_text, encoding="utf-8")
+            except OSError as exc:
+                logger.debug("写入沙箱缓存文件失败：%s", exc)
+        return rel_key
+    if kind == "java.readTxtFile":
+        raw_path = "" if not args or args[0] is None else str(args[0]).strip()
+        if not raw_path:
+            return ""
+        normalized = raw_path.replace("\\", "/").lstrip("/")
+        if "\x00" in normalized or Path(raw_path).is_absolute():
+            return ""
+        parts = [p for p in normalized.split("/") if p not in ("", ".")]
+        if not parts or any(p == ".." for p in parts):
+            return ""
+        rel_key = "/".join(parts)
+        if rel_key in state.files:
+            return state.files[rel_key]
+        cache_key = f"cache/{rel_key}"
+        if cache_key in state.files:
+            return state.files[cache_key]
+        if state.cache_dir:
+            try:
+                root = Path(state.cache_dir).resolve()
+                for candidate_rel in (rel_key, cache_key):
+                    candidate = (root / candidate_rel).resolve()
+                    if candidate.is_relative_to(root) and candidate.is_file():
+                        return candidate.read_text(encoding="utf-8", errors="replace")
+            except OSError:
+                return ""
+        return ""
+    if kind == "java.openUrl":
+        target = "" if not args or args[0] is None else str(args[0])
+        state.logs.append(f"[openUrl] {target}")
+        logger.debug("Legado JS openUrl (headless ignored): %s", target)
+        return None
     if kind == "java.digestHex":
         algorithm = str(args[1] if len(args) > 1 else "MD5").lower()
         aliases = {
@@ -2373,6 +2472,28 @@ _PRELUDE = r"""
     log: function (msg) { return __rpc("java.log", [String(msg)]); },
     toast: function (msg) { return __rpc("java.toast", [String(msg)]); },
     longToast: function (msg) { return __rpc("java.toast", [String(msg)]); },
+    openUrl: function (url) { return __rpc("java.openUrl", [String(url == null ? "" : url)]); },
+    readTxtFile: function (path) {
+      var raw = path == null ? "" : String(path).trim();
+      if (!raw || raw.indexOf("\0") >= 0 || /^(\/|[a-zA-Z]:[\\/])/.test(raw)) { return ""; }
+      var parts = raw.replace(/\\/g, "/").split("/").filter(function (p) { return p && p !== "."; });
+      if (!parts.length || parts.indexOf("..") >= 0) { return ""; }
+      var norm = parts.join("/");
+      if (Object.prototype.hasOwnProperty.call(__mrFiles, norm)) { return String(__mrFiles[norm]); }
+      var cacheNorm = "cache/" + norm;
+      if (Object.prototype.hasOwnProperty.call(__mrFiles, cacheNorm)) { return String(__mrFiles[cacheNorm]); }
+      return __rpc("java.readTxtFile", [raw]);
+    },
+    downloadFile: function (a, b) {
+      if (arguments.length >= 2) {
+        var content = a == null ? "" : String(a);
+        var url = b == null ? "" : String(b);
+        var key = __rpc("java.downloadFile", [content, url]);
+        if (key) { __mrFiles[String(key)] = content; }
+        return key;
+      }
+      return __rpc("java.downloadFile", [a == null ? "" : String(a)]);
+    },
     t2s: function (s) { return __rpc("java.t2s", [String(s == null ? "" : s)]); },
     s2t: function (s) { return __rpc("java.s2t", [String(s == null ? "" : s)]); },
     androidId: function () { return "minireader000000"; },
@@ -3099,6 +3220,269 @@ _PRELUDE = r"""
   __JavaInflater.prototype.end = function () { this.__input = []; this.__output = []; return null; };
   __JavaInflater.prototype.reset = function () { this.__input = []; this.__output = []; this.__finished = false; return null; };
   __JavaInflater.__javaClassName = "Inflater";
+  function __JavaBigInteger(value, radix) {
+    if (!(this instanceof __JavaBigInteger)) { return new __JavaBigInteger(value, radix); }
+    this.__val = __toBigInt(value, radix);
+  }
+  function __toBigInt(value, radix) {
+    if (value instanceof __JavaBigInteger) { return value.__val; }
+    if (typeof value === "bigint") { return value; }
+    if (Array.isArray(value)) {
+      if (!value.length) { return BigInt(0); }
+      var neg = ((Number(value[0]) | 0) << 24 >> 24) < 0;
+      var acc = BigInt(0);
+      var byteMask = BigInt(255);
+      for (var i = 0; i < value.length; i++) {
+        var b = BigInt(Number(value[i]) & 255);
+        acc = (acc << BigInt(8)) | (neg ? (b ^ byteMask) : b);
+      }
+      return neg ? -(acc + BigInt(1)) : acc;
+    }
+    if (typeof value === "number") {
+      if (!isFinite(value)) { throw new Error("NumberFormatException: " + value); }
+      return BigInt(Math.trunc(value));
+    }
+    if (value instanceof __JavaString) { value = value.__text; }
+    if (value === null || value === undefined) { throw new Error("NumberFormatException: null"); }
+    var text = String(value).trim();
+    if (!text) { throw new Error("NumberFormatException: empty string"); }
+    var r = radix === undefined || radix === null ? 10 : Number(radix);
+    if (!isFinite(r) || r < 2 || r > 36 || Math.floor(r) !== r) {
+      throw new Error("NumberFormatException: invalid radix " + radix);
+    }
+    if (r === 10) {
+      if (!/^[+-]?[0-9]+$/.test(text)) { throw new Error("NumberFormatException: " + text); }
+      return BigInt(text);
+    }
+    var sign = BigInt(1);
+    if (text[0] === "-") { sign = BigInt(-1); text = text.slice(1); }
+    else if (text[0] === "+") { text = text.slice(1); }
+    if (!text) { throw new Error("NumberFormatException: " + value); }
+    var base = BigInt(r);
+    var res = BigInt(0);
+    for (var j = 0; j < text.length; j++) {
+      var d = parseInt(text[j], r);
+      if (isNaN(d) || d >= r) { throw new Error("NumberFormatException: " + value); }
+      res = res * base + BigInt(d);
+    }
+    return sign * res;
+  }
+  function __asBI(v) { return v instanceof __JavaBigInteger ? v.__val : __toBigInt(v); }
+  function __wrapBI(v) { var o = Object.create(__JavaBigInteger.prototype); o.__val = v; return o; }
+  __JavaBigInteger.valueOf = function (n) { return __wrapBI(__toBigInt(n)); };
+  __JavaBigInteger.ZERO = __wrapBI(BigInt(0));
+  __JavaBigInteger.ONE = __wrapBI(BigInt(1));
+  __JavaBigInteger.TEN = __wrapBI(BigInt(10));
+  __JavaBigInteger.prototype.add = function (b) { return __wrapBI(this.__val + __asBI(b)); };
+  __JavaBigInteger.prototype.subtract = function (b) { return __wrapBI(this.__val - __asBI(b)); };
+  __JavaBigInteger.prototype.multiply = function (b) { return __wrapBI(this.__val * __asBI(b)); };
+  __JavaBigInteger.prototype.divide = function (b) {
+    var d = __asBI(b);
+    if (d === BigInt(0)) { throw new Error("ArithmeticException: division by zero"); }
+    return __wrapBI(this.__val / d);
+  };
+  __JavaBigInteger.prototype.remainder = function (b) {
+    var d = __asBI(b);
+    if (d === BigInt(0)) { throw new Error("ArithmeticException: division by zero"); }
+    return __wrapBI(this.__val % d);
+  };
+  __JavaBigInteger.prototype.mod = function (b) {
+    var m = __asBI(b);
+    if (m <= BigInt(0)) { throw new Error("ArithmeticException: modulus not positive"); }
+    var r = this.__val % m;
+    return __wrapBI(r < BigInt(0) ? r + m : r);
+  };
+  __JavaBigInteger.prototype.pow = function (n) {
+    var exp = Number(n);
+    if (!isFinite(exp) || exp < 0) { throw new Error("ArithmeticException: negative exponent"); }
+    return __wrapBI(this.__val ** BigInt(Math.floor(exp)));
+  };
+  __JavaBigInteger.prototype.negate = function () { return __wrapBI(-this.__val); };
+  __JavaBigInteger.prototype.abs = function () { return __wrapBI(this.__val < BigInt(0) ? -this.__val : this.__val); };
+  __JavaBigInteger.prototype.and = function (b) { return __wrapBI(this.__val & __asBI(b)); };
+  __JavaBigInteger.prototype.or = function (b) { return __wrapBI(this.__val | __asBI(b)); };
+  __JavaBigInteger.prototype.xor = function (b) { return __wrapBI(this.__val ^ __asBI(b)); };
+  __JavaBigInteger.prototype.not = function () { return __wrapBI(~this.__val); };
+  __JavaBigInteger.prototype.andNot = function (b) { return __wrapBI(this.__val & ~__asBI(b)); };
+  __JavaBigInteger.prototype.shiftLeft = function (n) {
+    var k = Math.trunc(Number(n) || 0);
+    return __wrapBI(k >= 0 ? (this.__val << BigInt(k)) : (this.__val >> BigInt(-k)));
+  };
+  __JavaBigInteger.prototype.shiftRight = function (n) {
+    var k = Math.trunc(Number(n) || 0);
+    return __wrapBI(k >= 0 ? (this.__val >> BigInt(k)) : (this.__val << BigInt(-k)));
+  };
+  __JavaBigInteger.prototype.testBit = function (n) {
+    var k = Math.trunc(Number(n) || 0);
+    if (k < 0) { throw new Error("ArithmeticException: negative bit address"); }
+    return ((this.__val >> BigInt(k)) & BigInt(1)) === BigInt(1);
+  };
+  __JavaBigInteger.prototype.setBit = function (n) {
+    var k = Math.trunc(Number(n) || 0);
+    if (k < 0) { throw new Error("ArithmeticException: negative bit address"); }
+    return __wrapBI(this.__val | (BigInt(1) << BigInt(k)));
+  };
+  __JavaBigInteger.prototype.bitLength = function () {
+    var v = this.__val < BigInt(0) ? ~this.__val : this.__val;
+    return v === BigInt(0) ? 0 : v.toString(2).length;
+  };
+  __JavaBigInteger.prototype.signum = function () {
+    return this.__val < BigInt(0) ? -1 : (this.__val > BigInt(0) ? 1 : 0);
+  };
+  __JavaBigInteger.prototype.compareTo = function (b) {
+    var o = __asBI(b);
+    return this.__val < o ? -1 : (this.__val > o ? 1 : 0);
+  };
+  __JavaBigInteger.prototype.equals = function (b) {
+    if (b instanceof __JavaBigInteger) { return this.__val === b.__val; }
+    try { return this.__val === __toBigInt(b); } catch (e) { return false; }
+  };
+  __JavaBigInteger.prototype.intValue = function () { return Number(BigInt.asIntN(32, this.__val)); };
+  __JavaBigInteger.prototype.longValue = function () { return Number(BigInt.asIntN(64, this.__val)); };
+  __JavaBigInteger.prototype.doubleValue = function () { return Number(this.__val); };
+  __JavaBigInteger.prototype.toByteArray = function () {
+    var v = this.__val;
+    if (v === BigInt(0)) { return [0]; }
+    var byteLen = Math.floor(this.bitLength() / 8) + 1;
+    var mask = (BigInt(1) << BigInt(byteLen * 8)) - BigInt(1);
+    var u = v & mask;
+    var out = [];
+    for (var i = byteLen - 1; i >= 0; i--) {
+      var raw = Number((u >> BigInt(i * 8)) & BigInt(255));
+      out.push(raw > 127 ? raw - 256 : raw);
+    }
+    return out;
+  };
+  __JavaBigInteger.prototype.toString = function (radix) {
+    var r = radix === undefined || radix === null ? 10 : Number(radix);
+    return this.__val.toString(r);
+  };
+  __JavaBigInteger.prototype.valueOf = __JavaBigInteger.prototype.toString;
+  __JavaBigInteger.__javaClassName = "BigInteger";
+
+  function __JavaSecureRandom() {
+    if (!(this instanceof __JavaSecureRandom)) { return new __JavaSecureRandom(); }
+  }
+  __JavaSecureRandom.prototype.nextBytes = function (byteArray) {
+    if (!Array.isArray(byteArray)) { return null; }
+    var n = byteArray.length;
+    if (n <= 0) { return null; }
+    var generated = __rpc("java.randomBytes", [n]);
+    for (var i = 0; i < n; i++) { byteArray[i] = generated[i] | 0; }
+    return null;
+  };
+  __JavaSecureRandom.prototype.generateSeed = function (n) {
+    var count = Math.max(0, Math.trunc(Number(n) || 0));
+    return count > 0 ? __rpc("java.randomBytes", [count]) : [];
+  };
+  __JavaSecureRandom.prototype.nextInt = function (bound) {
+    var raw = __rpc("java.randomBytes", [4]);
+    var u = (((raw[0] & 255) << 24) | ((raw[1] & 255) << 16) | ((raw[2] & 255) << 8) | (raw[3] & 255)) >>> 0;
+    if (bound === undefined || bound === null) { return u | 0; }
+    var b = Math.trunc(Number(bound));
+    if (!isFinite(b) || b <= 0) { throw new Error("IllegalArgumentException: bound must be positive"); }
+    return u % b;
+  };
+  __JavaSecureRandom.prototype.nextLong = function () {
+    var raw = __rpc("java.randomBytes", [8]);
+    var acc = BigInt(0);
+    for (var i = 0; i < 8; i++) { acc = (acc << BigInt(8)) | BigInt(raw[i] & 255); }
+    return Number(BigInt.asIntN(64, acc));
+  };
+  __JavaSecureRandom.prototype.nextBoolean = function () {
+    return ((__rpc("java.randomBytes", [1])[0] || 0) & 1) === 1;
+  };
+  __JavaSecureRandom.__javaClassName = "SecureRandom";
+
+  function __JavaByteArrayInputStream(buf, offset, length) {
+    if (!(this instanceof __JavaByteArrayInputStream)) {
+      return new __JavaByteArrayInputStream(buf, offset, length);
+    }
+    var src = __javaBytes(buf);
+    var start = offset === undefined ? 0 : Math.max(0, Math.trunc(Number(offset) || 0));
+    var end = length === undefined ? src.length : Math.min(src.length, start + Math.max(0, Math.trunc(Number(length) || 0)));
+    this.__buf = src.slice(0, src.length);
+    this.__pos = Math.min(start, end);
+    this.__mark = this.__pos;
+    this.__count = end;
+  }
+  __JavaByteArrayInputStream.prototype.read = function (dest, off, len) {
+    if (dest === undefined) {
+      if (this.__pos >= this.__count) { return -1; }
+      return this.__buf[this.__pos++] & 255;
+    }
+    if (!Array.isArray(dest)) { return -1; }
+    var offset = off === undefined ? 0 : Math.trunc(Number(off) || 0);
+    var count = len === undefined ? (dest.length - offset) : Math.trunc(Number(len) || 0);
+    if (count <= 0) { return 0; }
+    if (this.__pos >= this.__count) { return -1; }
+    var avail = this.__count - this.__pos;
+    var n = Math.min(avail, count);
+    for (var i = 0; i < n; i++) { dest[offset + i] = this.__buf[this.__pos + i]; }
+    this.__pos += n;
+    return n;
+  };
+  __JavaByteArrayInputStream.prototype.readAllBytes = function () {
+    var out = this.__buf.slice(this.__pos, this.__count);
+    this.__pos = this.__count;
+    return out;
+  };
+  __JavaByteArrayInputStream.prototype.__remainingBytes = function () {
+    return this.readAllBytes();
+  };
+  __JavaByteArrayInputStream.prototype.skip = function (n) {
+    var req = Math.max(0, Math.trunc(Number(n) || 0));
+    var actual = Math.min(req, this.__count - this.__pos);
+    this.__pos += actual;
+    return actual;
+  };
+  __JavaByteArrayInputStream.prototype.available = function () { return Math.max(0, this.__count - this.__pos); };
+  __JavaByteArrayInputStream.prototype.markSupported = function () { return true; };
+  __JavaByteArrayInputStream.prototype.mark = function () { this.__mark = this.__pos; return null; };
+  __JavaByteArrayInputStream.prototype.reset = function () { this.__pos = this.__mark; return null; };
+  __JavaByteArrayInputStream.prototype.close = function () { return null; };
+  __JavaByteArrayInputStream.__javaClassName = "ByteArrayInputStream";
+
+  function __JavaGZIPInputStream(inputStream) {
+    if (!(this instanceof __JavaGZIPInputStream)) { return new __JavaGZIPInputStream(inputStream); }
+    var raw = [];
+    if (inputStream && typeof inputStream.__remainingBytes === "function") {
+      raw = inputStream.__remainingBytes();
+    } else if (inputStream && typeof inputStream.readAllBytes === "function") {
+      raw = inputStream.readAllBytes();
+    } else if (Array.isArray(inputStream)) {
+      raw = inputStream;
+    }
+    this.__data = __javaBytes(__rpc("java.gunzip", [raw]));
+    this.__pos = 0;
+    this.__closed = false;
+  }
+  __JavaGZIPInputStream.prototype.read = function (dest, off, len) {
+    if (this.__closed) { return -1; }
+    if (dest === undefined) {
+      if (this.__pos >= this.__data.length) { return -1; }
+      return this.__data[this.__pos++] & 255;
+    }
+    if (!Array.isArray(dest)) { return -1; }
+    var offset = off === undefined ? 0 : Math.trunc(Number(off) || 0);
+    var count = len === undefined ? (dest.length - offset) : Math.trunc(Number(len) || 0);
+    if (count <= 0) { return 0; }
+    if (this.__pos >= this.__data.length) { return -1; }
+    var n = Math.min(this.__data.length - this.__pos, count);
+    for (var i = 0; i < n; i++) { dest[offset + i] = this.__data[this.__pos + i]; }
+    this.__pos += n;
+    return n;
+  };
+  __JavaGZIPInputStream.prototype.available = function () {
+    return this.__closed ? 0 : (this.__pos < this.__data.length ? 1 : 0);
+  };
+  __JavaGZIPInputStream.prototype.close = function () {
+    this.__closed = true;
+    this.__data = [];
+    return null;
+  };
+  __JavaGZIPInputStream.__javaClassName = "GZIPInputStream";
+
   function __JavaByteArrayOutputStream() {
     if (!(this instanceof __JavaByteArrayOutputStream)) { return new __JavaByteArrayOutputStream(); }
     this.__data = [];
@@ -3419,13 +3803,13 @@ _PRELUDE = r"""
       equals: function (a, b) { return a === b; },
       toString: function (v) { return String(v); }
     },
-    zip: { Inflater: __JavaInflater },
+    zip: { Inflater: __JavaInflater, GZIPInputStream: __JavaGZIPInputStream },
     regex: { Pattern: __JavaPattern }
   };
   __JavaUtil.HashMap.__javaClassName = "HashMap";
   __JavaUtil.ArrayList.__javaClassName = "ArrayList";
   __JavaUtil.LinkedList.__javaClassName = "LinkedList";
-  var __JavaSecurity = { MessageDigest: __JavaMessageDigest };
+  var __JavaSecurity = { MessageDigest: __JavaMessageDigest, SecureRandom: __JavaSecureRandom };
   var __JavaxCrypto = {
     Cipher: __JavaCipher, spec: {
       SecretKeySpec: __JavaSecretKeySpec, IvParameterSpec: __JavaIvParameterSpec
@@ -3444,11 +3828,15 @@ _PRELUDE = r"""
       },
       Thread: { sleep: function () { return null; } }
     },
+    math: { BigInteger: __JavaBigInteger },
     util: __JavaUtil,
     text: { SimpleDateFormat: __JavaSimpleDateFormat },
     net: { URL: __JavaURL, URLEncoder: __JavaURLEncoder, URLDecoder: __JavaURLDecoder },
     security: __JavaSecurity,
-    io: { ByteArrayOutputStream: __JavaByteArrayOutputStream },
+    io: {
+      ByteArrayInputStream: __JavaByteArrayInputStream,
+      ByteArrayOutputStream: __JavaByteArrayOutputStream
+    },
     nio: {}
   };
   globalThis.Packages.java.util.zip = __JavaUtil.zip;
@@ -3468,12 +3856,16 @@ _PRELUDE = r"""
     return s === undefined || s === null || String(s).length === 0;
   } } } };
   globalThis.Packages.org.jsoup.parser = { Parser: __Parser };
+  globalThis.java.math = { BigInteger: __JavaBigInteger };
   globalThis.java.util = __JavaUtil;
   globalThis.java.util.zip = __JavaUtil.zip;
   globalThis.java.util.regex = __JavaUtil.regex;
   globalThis.java.text = { SimpleDateFormat: __JavaSimpleDateFormat };
   globalThis.java.net = { URL: __JavaURL, URLEncoder: __JavaURLEncoder, URLDecoder: __JavaURLDecoder };
-  globalThis.java.io = { ByteArrayOutputStream: __JavaByteArrayOutputStream };
+  globalThis.java.io = {
+    ByteArrayInputStream: __JavaByteArrayInputStream,
+    ByteArrayOutputStream: __JavaByteArrayOutputStream
+  };
   globalThis.java.security = __JavaSecurity;
   globalThis.javax = { crypto: __JavaxCrypto };
   var __javaTypeMap = {
@@ -3501,11 +3893,15 @@ _PRELUDE = r"""
     "java.util.Base64": __JavaBase64,
     "java.util.Objects": __JavaUtil.Objects,
     "java.util.zip.Inflater": __JavaInflater,
+    "java.util.zip.GZIPInputStream": __JavaGZIPInputStream,
+    "java.math.BigInteger": __JavaBigInteger,
     "java.net.URL": __JavaURL,
     "java.net.URLEncoder": __JavaURLEncoder,
     "java.net.URLDecoder": __JavaURLDecoder,
+    "java.io.ByteArrayInputStream": __JavaByteArrayInputStream,
     "java.io.ByteArrayOutputStream": __JavaByteArrayOutputStream,
     "java.security.MessageDigest": __JavaMessageDigest,
+    "java.security.SecureRandom": __JavaSecureRandom,
     "javax.crypto.Cipher": __JavaCipher,
     "javax.crypto.spec.SecretKeySpec": __JavaSecretKeySpec,
     "javax.crypto.spec.IvParameterSpec": __JavaIvParameterSpec,
@@ -3918,6 +4314,7 @@ _PRELUDE = r"""
     }
   };
 
+  var __mrFiles = __clone(__seed.files || {});
   var __mrCache = __clone(__seed.cache || {});
   var __mrCacheExpiry = __clone(__seed.cacheExpiry || {});
   var __mrCacheRemove = function (key) {
@@ -4312,13 +4709,14 @@ def eval_js(
     # snapshot; effects are committed to the JSState once evaluation succeeds.
     replay_state_fields = (
         "java_values", "source_variables", "source_info",
-        "book_variables", "cookies", "cache", "logs",
+        "book_variables", "cookies", "cache", "files", "logs",
     )
     replay_state_base = {
         name: copy.deepcopy(getattr(js_state, name)) for name in replay_state_fields
     }
     replay_mutating_kinds = frozenset({
-        "java.put", "java.log", "java.toast", "source.put", "source.putVariable",
+        "java.put", "java.log", "java.toast", "java.openUrl",
+        "java.downloadFile", "source.put", "source.putVariable",
         "source.replaceVariable", "source.putLoginHeader",
         "source.putLoginInfo", "source.removeLoginHeader",
         "source.removeLoginInfo", "book.putVariable", "cookie.set",
@@ -4349,6 +4747,7 @@ def eval_js(
                 "nowMs": frozen_now_ms,
                 "randomSeed": random_seed,
                 "cookies": _jsonable(js_state.cookies),
+                "files": _jsonable(js_state.files),
                 "cache": _jsonable(js_state.cache),
                 "cacheExpiry": {
                     str(cache_key): int(expires_at * 1000)
