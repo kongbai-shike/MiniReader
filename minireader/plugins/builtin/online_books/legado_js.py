@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import base64
 import copy
+import datetime
 import hashlib
 import html as html_lib
 import json
@@ -1002,6 +1003,158 @@ def _time_format(value: Any) -> str:
         return ""
 
 
+_NAMED_TZ_OFFSETS = {
+    "utc": 0.0,
+    "gmt": 0.0,
+    "z": 0.0,
+    "asia/shanghai": 8.0,
+    "asia/chongqing": 8.0,
+    "asia/hong_kong": 8.0,
+    "asia/taipei": 8.0,
+    "asia/tokyo": 9.0,
+    "america/new_york": -5.0,
+}
+
+
+def _parse_tz_offset(tz_spec: Any) -> datetime.timezone | None:
+    if tz_spec is None or isinstance(tz_spec, bool):
+        return None
+    if isinstance(tz_spec, (int, float)):
+        hours = float(tz_spec)
+        if not math.isfinite(hours) or abs(hours) >= 24.0:
+            return None
+        return datetime.timezone(datetime.timedelta(hours=hours))
+    raw = str(tz_spec).strip()
+    if not raw:
+        return None
+    low = raw.lower()
+    if low in _NAMED_TZ_OFFSETS:
+        return datetime.timezone(datetime.timedelta(hours=_NAMED_TZ_OFFSETS[low]))
+    cleaned = re.sub(r"^(?:utc|gmt)", "", raw, flags=re.IGNORECASE).strip()
+    match = re.fullmatch(r"([+-]?)(\d{1,2})(?::?(\d{2}))?", cleaned)
+    if match:
+        sign = -1.0 if match.group(1) == "-" else 1.0
+        hrs = int(match.group(2))
+        mins = int(match.group(3) or "0")
+        total_hours = sign * (hrs + mins / 60.0)
+        if abs(total_hours) < 24.0:
+            return datetime.timezone(datetime.timedelta(hours=total_hours))
+    return None
+
+
+def _format_java_date(
+    value: Any,
+    pattern: str,
+    *,
+    tz_spec: Any = None,
+    default_utc: bool = False,
+) -> str:
+    try:
+        stamp = float(value)
+    except (TypeError, ValueError):
+        return ""
+    if not math.isfinite(stamp):
+        return ""
+    if abs(stamp) < 100_000_000_000:
+        stamp *= 1000.0
+    tz = _parse_tz_offset(tz_spec)
+    if tz is None and default_utc:
+        tz = datetime.timezone.utc
+    try:
+        dt = datetime.datetime.fromtimestamp(stamp / 1000.0, tz=tz)
+    except (OSError, OverflowError, ValueError):
+        return ""
+    fmt = str(pattern or "yyyy-MM-dd HH:mm:ss")
+    ms = int(round(dt.microsecond / 1000.0)) % 1000
+    hour12 = dt.hour % 12 or 12
+    tokens = {
+        "yyyy": f"{dt.year:04d}",
+        "yy": f"{dt.year % 100:02d}",
+        "MM": f"{dt.month:02d}",
+        "M": str(dt.month),
+        "dd": f"{dt.day:02d}",
+        "d": str(dt.day),
+        "HH": f"{dt.hour:02d}",
+        "H": str(dt.hour),
+        "hh": f"{hour12:02d}",
+        "h": str(hour12),
+        "mm": f"{dt.minute:02d}",
+        "m": str(dt.minute),
+        "ss": f"{dt.second:02d}",
+        "s": str(dt.second),
+        "SSS": f"{ms:03d}",
+        "a": "AM" if dt.hour < 12 else "PM",
+    }
+    ordered_keys = ("yyyy", "SSS", "yy", "MM", "dd", "HH", "hh", "mm", "ss", "M", "d", "H", "h", "m", "s", "a")
+    out: list[str] = []
+    i = 0
+    length = len(fmt)
+    while i < length:
+        ch = fmt[i]
+        if ch == "'":
+            if i + 1 < length and fmt[i + 1] == "'":
+                out.append("'")
+                i += 2
+                continue
+            i += 1
+            while i < length:
+                if fmt[i] == "'":
+                    if i + 1 < length and fmt[i + 1] == "'":
+                        out.append("'")
+                        i += 2
+                    else:
+                        i += 1
+                        break
+                else:
+                    out.append(fmt[i])
+                    i += 1
+            continue
+        matched = False
+        for key in ordered_keys:
+            if fmt.startswith(key, i):
+                out.append(tokens[key])
+                i += len(key)
+                matched = True
+                break
+        if not matched:
+            out.append(ch)
+            i += 1
+    return "".join(out)
+
+
+def _regex_match_rpc(args: list[Any]) -> dict[str, Any]:
+    op = str(args[0] if args else "find_all")
+    pattern = str(args[1] if len(args) > 1 and args[1] is not None else "")
+    text = str(args[2] if len(args) > 2 and args[2] is not None else "")
+    java_flags = int(args[3] or 0) if len(args) > 3 and args[3] is not None else 0
+    py_flags = 0
+    if java_flags & 2:
+        py_flags |= re.IGNORECASE
+    if java_flags & 8:
+        py_flags |= re.MULTILINE
+    if java_flags & 32:
+        py_flags |= re.DOTALL
+    try:
+        compiled = re.compile(pattern, py_flags)
+    except re.error as exc:
+        raise ChannelError(f"无效的正则表达式：{exc}", "js_error", "legado") from exc
+    matches: list[dict[str, Any]] = []
+    if op == "fullmatch":
+        m = compiled.fullmatch(text)
+        if m is not None:
+            groups = [m.group(i) for i in range(compiled.groups + 1)]
+            spans = [[m.start(i), m.end(i)] for i in range(compiled.groups + 1)]
+            matches.append({"groups": groups, "spans": spans})
+    else:
+        for idx, m in enumerate(compiled.finditer(text)):
+            if idx >= 5000:
+                break
+            groups = [m.group(i) for i in range(compiled.groups + 1)]
+            spans = [[m.start(i), m.end(i)] for i in range(compiled.groups + 1)]
+            matches.append({"groups": groups, "spans": spans})
+    return {"group_count": compiled.groups, "matches": matches}
+
+
 def _signed_byte_list(data: bytes) -> list[int]:
     """Mirror Java's signed byte[] when a result crosses into JavaScript."""
     return [value if value < 128 else value - 256 for value in data]
@@ -1421,6 +1574,22 @@ def _handle_rpc(
         return _signed_byte_list(bytes(int(item) & 0xFF for item in result))
     if kind == "java.timeFormat":
         return _time_format(args[0] if args else 0)
+    if kind == "java.formatDate":
+        return _format_java_date(
+            args[0] if args else None,
+            str(args[1] if len(args) > 1 and args[1] else "yyyy-MM-dd HH:mm:ss"),
+            tz_spec=args[2] if len(args) > 2 else None,
+            default_utc=False,
+        )
+    if kind == "java.timeFormatUTC":
+        return _format_java_date(
+            args[0] if args else None,
+            str(args[1] if len(args) > 1 and args[1] else "yyyy-MM-dd HH:mm:ss"),
+            tz_spec=args[2] if len(args) > 2 else 0,
+            default_utc=True,
+        )
+    if kind == "java.regexMatch":
+        return _regex_match_rpc(args)
     if kind == "java.put":
         key = str(args[0]) if args else ""
         value = _jsonable(args[1] if len(args) > 1 else None)
@@ -2193,6 +2362,13 @@ _PRELUDE = r"""
     hexDecodeToString: function (s) { return __rpc("java.hexDecodeToString", [String(s)]); },
     encodeURI: function (s) { return encodeURI(String(s)); },
     timeFormat: function (ts) { return __rpc("java.timeFormat", [ts]); },
+    timeFormatUTC: function (ts, format, sh) {
+      return __rpc("java.timeFormatUTC", [
+        ts,
+        format === undefined || format === null ? "yyyy-MM-dd HH:mm:ss" : String(format),
+        sh === undefined ? 0 : sh
+      ]);
+    },
     put: function (k, v) { return __rpc("java.put", [String(k), __nullable(v)]); },
     log: function (msg) { return __rpc("java.log", [String(msg)]); },
     toast: function (msg) { return __rpc("java.toast", [String(msg)]); },
@@ -2292,6 +2468,7 @@ _PRELUDE = r"""
   globalThis.base64Decode = java.base64Decode;
   globalThis.hexDecodeToString = java.hexDecodeToString;
   globalThis.timeFormat = java.timeFormat;
+  globalThis.timeFormatUTC = java.timeFormatUTC;
   globalThis.getString = java.getString;
   globalThis.getStringList = java.getStringList;
   globalThis.getElements = java.getElements;
@@ -2973,16 +3150,277 @@ _PRELUDE = r"""
     }
   };
   __JavaURLDecoder.__javaClassName = "URLDecoder";
+  function __JavaLinkedHashMap(initial) {
+    var store = Object.create(null);
+    var order = [];
+    var map = {};
+    function removeKeyFromOrder(key) {
+      var idx = order.indexOf(key);
+      if (idx >= 0) { order.splice(idx, 1); }
+    }
+    map.put = function (k, v) {
+      var key = String(k);
+      if (!Object.prototype.hasOwnProperty.call(store, key)) { order.push(key); }
+      store[key] = v;
+      return v;
+    };
+    map.get = function (k) {
+      var key = String(k);
+      return Object.prototype.hasOwnProperty.call(store, key) ? store[key] : null;
+    };
+    map.getOrDefault = function (k, fallback) {
+      var val = map.get(k);
+      return val === null ? fallback : val;
+    };
+    map.containsKey = function (k) { return Object.prototype.hasOwnProperty.call(store, String(k)); };
+    map.containsValue = function (v) { return order.some(function (k) { return store[k] === v; }); };
+    map.remove = function (k) {
+      var key = String(k);
+      if (!Object.prototype.hasOwnProperty.call(store, key)) { return null; }
+      var old = store[key];
+      delete store[key];
+      removeKeyFromOrder(key);
+      return old;
+    };
+    map.size = function () { return order.length; };
+    map.isEmpty = function () { return order.length === 0; };
+    map.clear = function () {
+      for (var i = 0; i < order.length; i++) { delete store[order[i]]; }
+      order = [];
+      return null;
+    };
+    map.putAll = function (other) {
+      if (other && typeof other.entrySet === "function") {
+        other.entrySet().forEach(function (entry) { map.put(entry.getKey(), entry.getValue()); });
+      } else if (other && typeof other === "object") {
+        for (var key in other) {
+          if (Object.prototype.hasOwnProperty.call(other, key)) { map.put(key, other[key]); }
+        }
+      }
+      return null;
+    };
+    map.keySet = function () { return __javaList(order.slice()); };
+    map.values = function () { return __javaList(order.map(function (k) { return store[k]; })); };
+    map.entrySet = function () {
+      return __javaList(order.map(function (k) {
+        return {
+          getKey: function () { return k; },
+          getValue: function () { return store[k]; },
+          setValue: function (v) { store[k] = v; return v; }
+        };
+      }));
+    };
+    map.forEach = function (fn) {
+      order.forEach(function (k) { fn(k, store[k]); });
+      return null;
+    };
+    if (initial && typeof initial === "object") { map.putAll(initial); }
+    return map;
+  }
+  __JavaLinkedHashMap.__javaClassName = "LinkedHashMap";
+  function __JavaHashSet(initial) {
+    var items = [];
+    var set = {};
+    function indexOfItem(v) {
+      for (var i = 0; i < items.length; i++) {
+        if (items[i] === v || (items[i] !== items[i] && v !== v)) { return i; }
+      }
+      return -1;
+    }
+    set.add = function (v) {
+      if (indexOfItem(v) >= 0) { return false; }
+      items.push(v);
+      return true;
+    };
+    set.contains = function (v) { return indexOfItem(v) >= 0; };
+    set.remove = function (v) {
+      var idx = indexOfItem(v);
+      if (idx < 0) { return false; }
+      items.splice(idx, 1);
+      return true;
+    };
+    set.size = function () { return items.length; };
+    set.isEmpty = function () { return items.length === 0; };
+    set.clear = function () { items = []; return null; };
+    set.addAll = function (other) {
+      var changed = false;
+      if (other && typeof other.toArray === "function") {
+        var arr = other.toArray();
+        for (var i = 0; i < arr.length; i++) { if (set.add(arr[i])) { changed = true; } }
+      } else if (Array.isArray(other)) {
+        for (var j = 0; j < other.length; j++) { if (set.add(other[j])) { changed = true; } }
+      }
+      return changed;
+    };
+    set.toArray = function () { return items.slice(); };
+    set.forEach = function (fn) { items.forEach(fn); return null; };
+    if (initial !== undefined && initial !== null) { set.addAll(initial); }
+    return set;
+  }
+  __JavaHashSet.__javaClassName = "HashSet";
+  var __JavaCollections = {
+    sort: function (list, comparator) {
+      if (!list || typeof list.length !== "number" || list.length <= 1) { return list; }
+      var copy = Array.prototype.slice.call(list);
+      if (typeof comparator === "function") {
+        copy.sort(comparator);
+      } else {
+        copy.sort(function (a, b) {
+          if (typeof a === "number" && typeof b === "number") { return a - b; }
+          var sa = String(a);
+          var sb = String(b);
+          return sa < sb ? -1 : (sa > sb ? 1 : 0);
+        });
+      }
+      for (var i = 0; i < copy.length; i++) { list[i] = copy[i]; }
+      return list;
+    },
+    reverse: function (list) {
+      if (!list || typeof list.length !== "number" || list.length <= 1) { return list; }
+      var copy = Array.prototype.slice.call(list).reverse();
+      for (var i = 0; i < copy.length; i++) { list[i] = copy[i]; }
+      return list;
+    },
+    emptyList: function () { return __javaList([]); },
+    emptyMap: function () { return __JavaHashMap(); },
+    singletonList: function (v) { return __javaList([v]); }
+  };
+  __JavaCollections.__javaClassName = "Collections";
+  function __JavaDate(ms) {
+    if (!(this instanceof __JavaDate)) { return new __JavaDate(ms); }
+    this.__ms = ms === undefined || ms === null ? Number(__seed.nowMs || 0) : Number(ms);
+  }
+  __JavaDate.prototype.getTime = function () { return this.__ms; };
+  __JavaDate.prototype.valueOf = function () { return this.__ms; };
+  __JavaDate.prototype.toString = function () {
+    return __rpc("java.formatDate", [this.__ms, "yyyy-MM-dd HH:mm:ss", null]);
+  };
+  __JavaDate.__javaClassName = "Date";
+  function __JavaLocale(language, country) {
+    if (!(this instanceof __JavaLocale)) { return new __JavaLocale(language, country); }
+    this.language = String(language || "");
+    this.country = String(country || "");
+  }
+  __JavaLocale.prototype.getLanguage = function () { return this.language; };
+  __JavaLocale.prototype.getCountry = function () { return this.country; };
+  __JavaLocale.prototype.toString = function () {
+    return this.country ? (this.language + "_" + this.country) : this.language;
+  };
+  __JavaLocale.CHINA = new __JavaLocale("zh", "CN");
+  __JavaLocale.CHINESE = new __JavaLocale("zh", "");
+  __JavaLocale.US = new __JavaLocale("en", "US");
+  __JavaLocale.ENGLISH = new __JavaLocale("en", "");
+  __JavaLocale.JAPAN = new __JavaLocale("ja", "JP");
+  __JavaLocale.ROOT = new __JavaLocale("", "");
+  __JavaLocale.getDefault = function () { return __JavaLocale.CHINA; };
+  __JavaLocale.__javaClassName = "Locale";
+  function __JavaSimpleDateFormat(pattern, locale) {
+    if (!(this instanceof __JavaSimpleDateFormat)) { return new __JavaSimpleDateFormat(pattern, locale); }
+    this.__pattern = String(pattern || "yyyy-MM-dd HH:mm:ss");
+    this.__locale = locale || __JavaLocale.CHINA;
+    this.__tz = null;
+  }
+  __JavaSimpleDateFormat.prototype.setTimeZone = function (tz) {
+    this.__tz = tz === undefined || tz === null ? null : (typeof tz.getID === "function" ? tz.getID() : tz);
+    return null;
+  };
+  __JavaSimpleDateFormat.prototype.format = function (input) {
+    var value = input;
+    if (value && typeof value.getTime === "function") { value = value.getTime(); }
+    return __rpc("java.formatDate", [value, this.__pattern, this.__tz]);
+  };
+  __JavaSimpleDateFormat.__javaClassName = "SimpleDateFormat";
+  function __JavaMatcher(pattern, flags, text) {
+    var input = text === undefined || text === null ? "" : String(text);
+    var regexText = String(pattern);
+    var regexFlags = Number(flags || 0);
+    var cache = null;
+    var index = -1;
+    var active = null;
+    function load(op) {
+      var res = __rpc("java.regexMatch", [op, regexText, input, regexFlags]);
+      cache = res || { group_count: 0, matches: [] };
+      return cache;
+    }
+    return {
+      find: function () {
+        if (!cache) { load("find_all"); }
+        index += 1;
+        if (index < cache.matches.length) {
+          active = cache.matches[index];
+          return true;
+        }
+        active = null;
+        return false;
+      },
+      matches: function () {
+        var res = load("fullmatch");
+        index = 0;
+        active = res.matches.length ? res.matches[0] : null;
+        return active !== null;
+      },
+      group: function (n) {
+        if (!active) { throw new Error("IllegalStateException: No match found"); }
+        var idx = n === undefined || n === null ? 0 : Number(n);
+        if (idx < 0 || idx >= active.groups.length) {
+          throw new Error("IndexOutOfBoundsException: No group " + idx);
+        }
+        return active.groups[idx];
+      },
+      groupCount: function () {
+        if (!cache) { load("find_all"); }
+        return Number(cache.group_count || 0);
+      },
+      start: function (n) {
+        if (!active) { throw new Error("IllegalStateException: No match found"); }
+        var idx = n === undefined || n === null ? 0 : Number(n);
+        return active.spans[idx][0];
+      },
+      end: function (n) {
+        if (!active) { throw new Error("IllegalStateException: No match found"); }
+        var idx = n === undefined || n === null ? 0 : Number(n);
+        return active.spans[idx][1];
+      },
+      reset: function () {
+        index = -1;
+        active = null;
+        return this;
+      }
+    };
+  }
+  var __JavaPattern = {
+    CASE_INSENSITIVE: 2,
+    MULTILINE: 8,
+    DOTALL: 32,
+    compile: function (regex, flags) {
+      var pat = String(regex);
+      var fl = Number(flags || 0);
+      return {
+        pattern: function () { return pat; },
+        flags: function () { return fl; },
+        matcher: function (text) { return __JavaMatcher(pat, fl, text); },
+        toString: function () { return pat; }
+      };
+    },
+    matches: function (regex, text) {
+      return __JavaMatcher(regex, 0, text).matches();
+    }
+  };
+  __JavaPattern.__javaClassName = "Pattern";
   var __JavaUtil = {
     Base64: __JavaBase64, Arrays: __JavaArrays,
-    HashMap: __JavaHashMap, ArrayList: __JavaArrayList,
-    LinkedList: __JavaLinkedList, Objects: {
+    HashMap: __JavaHashMap, LinkedHashMap: __JavaLinkedHashMap,
+    HashSet: __JavaHashSet, Collections: __JavaCollections,
+    ArrayList: __JavaArrayList, LinkedList: __JavaLinkedList,
+    Date: __JavaDate, Locale: __JavaLocale,
+    Objects: {
       isNull: function (v) { return v === null || v === undefined; },
       nonNull: function (v) { return v !== null && v !== undefined; },
       equals: function (a, b) { return a === b; },
       toString: function (v) { return String(v); }
     },
-    zip: { Inflater: __JavaInflater }
+    zip: { Inflater: __JavaInflater },
+    regex: { Pattern: __JavaPattern }
   };
   __JavaUtil.HashMap.__javaClassName = "HashMap";
   __JavaUtil.ArrayList.__javaClassName = "ArrayList";
@@ -3007,6 +3445,7 @@ _PRELUDE = r"""
       Thread: { sleep: function () { return null; } }
     },
     util: __JavaUtil,
+    text: { SimpleDateFormat: __JavaSimpleDateFormat },
     net: { URL: __JavaURL, URLEncoder: __JavaURLEncoder, URLDecoder: __JavaURLDecoder },
     security: __JavaSecurity,
     io: { ByteArrayOutputStream: __JavaByteArrayOutputStream },
@@ -3031,6 +3470,8 @@ _PRELUDE = r"""
   globalThis.Packages.org.jsoup.parser = { Parser: __Parser };
   globalThis.java.util = __JavaUtil;
   globalThis.java.util.zip = __JavaUtil.zip;
+  globalThis.java.util.regex = __JavaUtil.regex;
+  globalThis.java.text = { SimpleDateFormat: __JavaSimpleDateFormat };
   globalThis.java.net = { URL: __JavaURL, URLEncoder: __JavaURLEncoder, URLDecoder: __JavaURLDecoder };
   globalThis.java.io = { ByteArrayOutputStream: __JavaByteArrayOutputStream };
   globalThis.java.security = __JavaSecurity;
@@ -3049,6 +3490,13 @@ _PRELUDE = r"""
     "java.util.ArrayList": __JavaArrayList,
     "java.util.LinkedList": __JavaLinkedList,
     "java.util.HashMap": __JavaHashMap,
+    "java.util.LinkedHashMap": __JavaLinkedHashMap,
+    "java.util.HashSet": __JavaHashSet,
+    "java.util.Collections": __JavaCollections,
+    "java.util.Date": __JavaDate,
+    "java.util.Locale": __JavaLocale,
+    "java.util.regex.Pattern": __JavaPattern,
+    "java.text.SimpleDateFormat": __JavaSimpleDateFormat,
     "java.util.Arrays": __JavaArrays,
     "java.util.Base64": __JavaBase64,
     "java.util.Objects": __JavaUtil.Objects,
@@ -3392,6 +3840,34 @@ _PRELUDE = r"""
     __book.reverseToc = !!value;
     return null;
   };
+  var __durChapterIndex = (function () {
+    if (__book.durChapterIndex !== undefined && __book.durChapterIndex !== null) {
+      var n = Number(__book.durChapterIndex);
+      return isFinite(n) ? n : 0;
+    }
+    if (globalThis.chapter && globalThis.chapter.index !== undefined && globalThis.chapter.index !== null) {
+      var ci = Number(globalThis.chapter.index);
+      return isFinite(ci) ? ci : 0;
+    }
+    return 0;
+  })();
+  var __durChapterTitle = (function () {
+    if (__book.durChapterTitle !== undefined && __book.durChapterTitle !== null) {
+      return String(__book.durChapterTitle);
+    }
+    if (globalThis.chapter && globalThis.chapter.title !== undefined && globalThis.chapter.title !== null) {
+      return String(globalThis.chapter.title);
+    }
+    return "";
+  })();
+  Object.defineProperty(__book, "durChapterIndex", {
+    get: function () { return __durChapterIndex; },
+    enumerable: true, configurable: true
+  });
+  Object.defineProperty(__book, "durChapterTitle", {
+    get: function () { return __durChapterTitle; },
+    enumerable: true, configurable: true
+  });
   globalThis.book = __book;
 
   var __mrCookieLocal = {};

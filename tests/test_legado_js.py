@@ -1252,6 +1252,153 @@ class LegadoTaskBCompatTests(unittest.TestCase):
         self.assertEqual(out["full"], "https://legado.test/book/42?lang=zh#top")
 
 
+@unittest.skipUnless(HAS_RUNTIME, "py_mini_racer / V8 is not installed in this environment")
+class LegadoTaskFCompatTests(unittest.TestCase):
+    """Task F: five medium-priority generic Legado JS shims."""
+
+    def test_simple_date_format_locale_and_java_date_including_invalid(self) -> None:
+        out = eval_js(
+            """
+            var sdf = new Packages.java.text.SimpleDateFormat("yyyy-MM-dd HH:mm", Packages.java.util.Locale.CHINA);
+            sdf.setTimeZone("UTC");
+            var formatted = sdf.format(new Packages.java.util.Date(1704067200000));
+            var literalFmt = new Packages.java.text.SimpleDateFormat("yyyy'年'MM'月'dd'日'");
+            literalFmt.setTimeZone("UTC+8");
+            var shanghai = literalFmt.format(1704067200);
+            var invalid = sdf.format("not-a-date");
+            var nanVal = sdf.format(NaN);
+            return {
+              formatted: formatted,
+              shanghai: shanghai,
+              invalid: invalid,
+              nanVal: nanVal,
+              localeStr: Packages.java.util.Locale.CHINA.toString()
+            };
+            """
+        )
+        self.assertEqual(out["formatted"], "2024-01-01 00:00")
+        self.assertEqual(out["shanghai"], "2024年01月01日")
+        self.assertEqual(out["invalid"], "")
+        self.assertEqual(out["nanVal"], "")
+        self.assertEqual(out["localeStr"], "zh_CN")
+
+    def test_java_time_format_utc_with_timezone_offsets(self) -> None:
+        out = eval_js(
+            """
+            return {
+              utc: java.timeFormatUTC(1704067200000, "yyyy-MM-dd HH:mm", 0),
+              plus8: java.timeFormatUTC(1704067200000, "yyyy-MM-dd HH:mm", 8),
+              minus5: java.timeFormatUTC(1704067200000, "yyyy-MM-dd HH:mm", -5),
+              strOffset: java.timeFormatUTC(1704067200000, "yyyy-MM-dd HH:mm", "UTC+05:30"),
+              invalid: java.timeFormatUTC("bad", "yyyy-MM-dd HH:mm", 8)
+            };
+            """
+        )
+        self.assertEqual(out["utc"], "2024-01-01 00:00")
+        self.assertEqual(out["plus8"], "2024-01-01 08:00")
+        self.assertEqual(out["minus5"], "2023-12-31 19:00")
+        self.assertEqual(out["strOffset"], "2024-01-01 05:30")
+        self.assertEqual(out["invalid"], "")
+
+    def test_pattern_compile_matcher_find_group_and_mismatch(self) -> None:
+        out = eval_js(
+            """
+            var p = Packages.java.util.regex.Pattern.compile("book-(\\\\d+)(?:-([a-z]+))?", Packages.java.util.regex.Pattern.CASE_INSENSITIVE);
+            var m = p.matcher("id=BOOK-12-ab, id=book-34");
+            var hits = [];
+            while (m.find()) {
+              hits.push([m.group(0), m.group(1), m.group(2)]);
+            }
+            var miss = p.matcher("nothing here").find();
+            var fullOk = Packages.java.util.regex.Pattern.compile("^\\\\d+$").matcher("12345").matches();
+            var fullBad = Packages.java.util.regex.Pattern.compile("^\\\\d+$").matcher("12a").matches();
+            return {
+              hits: hits,
+              groupCount: m.groupCount(),
+              miss: miss,
+              fullOk: fullOk,
+              fullBad: fullBad
+            };
+            """
+        )
+        self.assertEqual(
+            out["hits"],
+            [["BOOK-12-ab", "12", "ab"], ["book-34", "34", None]],
+        )
+        self.assertEqual(out["groupCount"], 2)
+        self.assertFalse(out["miss"])
+        self.assertTrue(out["fullOk"])
+        self.assertFalse(out["fullBad"])
+
+    def test_linked_hashmap_hashset_and_collections_sort_reverse(self) -> None:
+        out = eval_js(
+            """
+            var lhm = new Packages.java.util.LinkedHashMap();
+            lhm.put("10", "ten");
+            lhm.put("2", "two");
+            lhm.put("a", "alpha");
+            lhm.put("10", "TEN");
+            var hs = new Packages.java.util.HashSet();
+            var add1 = hs.add("x");
+            var add2 = hs.add("x");
+            hs.add("y");
+            var nums = [3, 1, 2];
+            Packages.java.util.Collections.sort(nums);
+            var empty = [];
+            Packages.java.util.Collections.sort(empty);
+            var rev = ["a", "b", "c"];
+            Packages.java.util.Collections.reverse(rev);
+            return {
+              keys: lhm.keySet(),
+              ten: lhm.get("10"),
+              add1: add1,
+              add2: add2,
+              setSize: hs.size(),
+              hasY: hs.contains("y"),
+              nums: nums,
+              empty: empty,
+              rev: rev
+            };
+            """
+        )
+        self.assertEqual(out["keys"], ["10", "2", "a"])
+        self.assertEqual(out["ten"], "TEN")
+        self.assertTrue(out["add1"])
+        self.assertFalse(out["add2"])
+        self.assertEqual(out["setSize"], 2)
+        self.assertTrue(out["hasY"])
+        self.assertEqual(out["nums"], [1, 2, 3])
+        self.assertEqual(out["empty"], [])
+        self.assertEqual(out["rev"], ["c", "b", "a"])
+
+    def test_book_dur_chapter_index_and_title_are_read_only_with_defaults(self) -> None:
+        defaults = eval_js(
+            """
+            book.durChapterIndex = 99;
+            book.durChapterTitle = "hacked";
+            return { idx: book.durChapterIndex, title: book.durChapterTitle };
+            """
+        )
+        self.assertEqual(defaults, {"idx": 0, "title": ""})
+
+        state = JSState()
+        state.chapter = {"index": 7, "title": "第七章 试炼"}
+        from_chapter = eval_js(
+            "({idx: book.durChapterIndex, title: book.durChapterTitle})",
+            state=state,
+        )
+        self.assertEqual(from_chapter, {"idx": 7, "title": "第七章 试炼"})
+
+        state2 = JSState()
+        state2.book = {"durChapterIndex": 12, "durChapterTitle": "第十二章"}
+        state2.chapter = {"index": 3, "title": "第三章"}
+        from_book = eval_js(
+            "({idx: book.durChapterIndex, title: book.durChapterTitle})",
+            state=state2,
+        )
+        self.assertEqual(from_book, {"idx": 12, "title": "第十二章"})
+
+
 class RealLegadoDatasetTests(unittest.TestCase):
     """Acceptance counts against the user-provided real 852-source dataset."""
 
